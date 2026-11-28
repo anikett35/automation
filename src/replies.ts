@@ -1,0 +1,152 @@
+// Every WhatsApp text the bot sends to the dealer. Kept plain and easy to read on a phone:
+// short lines, *bold* labels (WhatsApp formatting), a blank line between sections, no emoji.
+
+import type { RequiredField } from './dealersip/parse';
+
+export function rupees(n: number): string {
+  return `Rs ${Math.round(n).toLocaleString('en-IN')}`;
+}
+
+const FIELD_HELP: Record<RequiredField, { label: string; example: string }> = {
+  model: { label: 'make, model and variant', example: 'model: Maruti Suzuki Baleno Delta' },
+  year: { label: 'year of the car', example: 'year: 2020' },
+  kilometers: { label: 'kilometres driven, full number', example: 'km: 58000' },
+  price: { label: 'price, full number', example: 'price: 650000' },
+  exteriorColor: { label: 'colour', example: 'color: White' },
+  interiorColor: { label: 'interior colour', example: 'interior: Black' },
+  vin: { label: '17-character VIN (chassis number)', example: 'vin: MA3EWB22S00123456' },
+};
+
+export interface MissingReply {
+  title: string;
+  missing: RequiredField[];
+  /** Short paragraphs shown before the list (RC result, conflicts, wrong price...). */
+  notes: string[];
+  /** Dealersip trims close to what the dealer sent, shown when the model is not found. */
+  modelChoices: string[];
+  /** The dealer named a model, but it is not in the Dealersip list. */
+  modelGiven: boolean;
+  /** No RC number was sent: suggest it, it fills most fields. */
+  suggestRc: boolean;
+}
+
+export function missingDetails(r: MissingReply): string {
+  const parts: string[] = [`*Car received: ${r.title}*\nNot listed yet. Some details are missing.`];
+  parts.push(...r.notes);
+
+  const asks: string[] = [];
+  for (const field of r.missing) {
+    const help = FIELD_HELP[field];
+    if (field === 'model' && r.modelGiven) {
+      const lines = [`*model:* "${r.title}" is not in the Dealersip model list.`];
+      if (r.modelChoices.length > 0) {
+        lines.push('Dealersip has:', ...r.modelChoices.map((c) => `- ${c}`));
+        lines.push(`example: model: ${r.modelChoices[0]}`);
+      } else {
+        lines.push('Send the exact model and variant, or add it in Dealersip first (Makes & Models).');
+      }
+      asks.push(lines.join('\n'));
+    } else {
+      asks.push(`*${help.example.split(':')[0]}:* ${help.label}\nexample: ${help.example}`);
+    }
+  }
+  parts.push(`*Please reply with:*\n\n${asks.join('\n\n')}`);
+
+  if (r.suggestRc && r.missing.some((f) => f === 'model' || f === 'vin' || f === 'year')) {
+    parts.push('*Tip:* send the RC number, example: rc: MH12AB1234\nModel, year, VIN and colour are then filled automatically.');
+  }
+  parts.push('Send everything in one message, then send *done*.\nTo drop this car, send *cancel*.');
+  return parts.join('\n\n');
+}
+
+export function listed(r: {
+  trimName: string; year?: number; price: number; kilometers: number; color?: string;
+  rc?: string; pid: number; uploaded: number; photos: number; link?: string | null; notes?: string[];
+}): string {
+  const rows = [
+    `*Car:* ${r.trimName}`,
+    r.year ? `*Year:* ${r.year}` : null,
+    `*Price:* ${rupees(r.price)}`,
+    `*Kilometres:* ${r.kilometers.toLocaleString('en-IN')} km`,
+    r.color ? `*Colour:* ${r.color}` : null,
+    r.rc ? `*RC:* ${r.rc}` : null,
+    `*Stock no:* ${r.pid}`,
+    `*Photos:* ${r.uploaded} of ${r.photos} uploaded`,
+  ].filter(Boolean).join('\n');
+  const parts = ['*Car listed on the website*', rows, ...(r.notes ?? [])];
+  if (r.photos === 0) parts.push('No photos were received. Send photos with the next car.');
+  if (r.link) parts.push(`*View listing:*\n${r.link}`);
+  return parts.join('\n\n');
+}
+
+export function alreadyListed(title: string, vin: string): string {
+  return `*Already listed*\n\n${title} (VIN ${vin}) is already on the website.\nIt was not posted again.`;
+}
+
+export function cancelled(): string {
+  return '*Cancelled*\n\nThis car was dropped. Send the next car any time.';
+}
+
+export function systemError(): string {
+  return '*Not listed: system problem*\n\nPlease send *done* in a few minutes to try again.\nNo need to send the photos again.';
+}
+
+export function mixedCars(names: string[]): string {
+  return [
+    '*Two different cars found*',
+    `This batch has photos or details of: ${names.join(' and ')}.\nNothing was listed.`,
+    '*Please send one car at a time:*\n1. Photos of one car\n2. Its details (or rc: number)\n3. *done*\n\nWait for the reply, then send the next car.',
+  ].join('\n\n');
+}
+
+// ── notes used inside missingDetails ──
+
+export function rcFound(rc: string, what: string): string {
+  return `*From RC ${rc}:* ${what}`;
+}
+
+export function rcNotFound(rc: string, reason?: string): string {
+  return `*RC ${rc} not found.*${reason && !/not found/i.test(reason) ? ` (${reason})` : ''}\nCheck the number, or send the details yourself.`;
+}
+
+export function rcMismatch(rc: string, rcCar: string, sentCar: string): string {
+  return `*RC and car do not match.*\nRC ${rc} is a ${rcCar}, but your message shows a ${sentCar}.\nSend the correct rc, or send model: to choose the model yourself.`;
+}
+
+export function priceLooksWrong(price: number): string {
+  return `*Price looks wrong:* ${rupees(price)}\nSend the full price, example: price: 1850000`;
+}
+
+export function previousDropped(title: string): string {
+  return `*Previous car not listed:* ${title} was waiting for details.\nIt was dropped because you sent a different car.`;
+}
+
+export function photosNotUsed(count: number, label: string): string {
+  return count === 1
+    ? `*1 photo not used:* it looks like a ${label}, not this car.`
+    : `*${count} photos not used:* they look like a ${label}, not this car.`;
+}
+
+export function rcUnavailable(rc: string): string {
+  return `*RC check not available right now* (government service is down).
+RC ${rc} will be checked again when you send *done* in a few minutes.
+Or send the details yourself.`;
+}
+
+export function checking(): string {
+  return '*Checking your car now.*\nThis takes about 1 minute. You will get a reply here.';
+}
+
+export function received(waitSeconds: number): string {
+  return `*Received.* Send all photos and details of this car.\nThe car is checked ${waitSeconds} seconds after your last message, or send *done* to start now.`;
+}
+
+export function loginNeeded(link: string | null): string {
+  return link
+    ? `*Dealersip login needed*\n\nCars sent now are waiting and will be posted after login.\n\nTap the link and log in (about 1 minute):\n${link}`
+    : '*Dealersip login needed*\n\nCars sent now are waiting and will be posted after login.\nRun on the PC: npm run session:capture';
+}
+
+export function plateRead(rc: string): string {
+  return `*Number plate read from the photos:* ${rc}\nIf this is wrong, send the correct one, example: rc: MH12AB1234`;
+}

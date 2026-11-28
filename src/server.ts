@@ -1,0 +1,147 @@
+// HTTP entry point of the car-listing automation.
+//
+//   POST /webhooks/wapkit           Wapkit webhook (event message.received, signed)
+//   GET  /health                    status: config problems, Dealersip login
+//   POST /admin/dealersip-session   { "cookie": "ASP.NET_SessionId=..." }   (Bearer ADMIN_TOKEN)
+//   POST /admin/run                 post every open batch now               (Bearer ADMIN_TOKEN)
+//   POST /admin/login-link          a one-tap Dealersip login link          (Bearer ADMIN_TOKEN)
+//   GET  /login/<token>             the login page itself (see remote-login.ts)
+//
+// Run: npm start   (env: see .env.example)
+
+import 'dotenv/config';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { configProblems, loadConfig } from './config';
+import { openStore, keys } from './store';
+import { log } from './log';
+import { parseMessageReceived, verifySignature, WapkitClient } from './wapkit';
+import { CarAutomation, defaultDeps } from './automation';
+import { RemoteLogin } from './remote-login';
+
+const MAX_BODY = 1024 * 1024;
+const KEEPALIVE_MS = 4 * 60_000;
+
+function readBody(req: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (size > MAX_BODY) { reject(new Error('body too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function send(res: http.ServerResponse, status: number, body: unknown) {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
+
+function adminAllowed(req: http.IncomingMessage, token: string): boolean {
+  if (!token) return false;
+  const given = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
+  const a = Buffer.from(given);
+  const b = Buffer.from(token);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+export function createServer(automation: CarAutomation, cfg = loadConfig(), remoteLogin: RemoteLogin | null = null) {
+  return http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    try {
+      // One-tap Dealersip login page (/login/<secret token>...). Nothing typed there is logged.
+      if (remoteLogin && url.pathname.startsWith('/login/') && (await remoteLogin.handle(req, res, url.pathname, () => readBody(req)))) return;
+
+      if (req.method === 'GET' && url.pathname === '/health') {
+        const session = await automation.getSession();
+        return send(res, 200, { ok: true, problems: configProblems(cfg), dealersipSessionStored: !!session });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/webhooks/wapkit') {
+        const raw = await readBody(req);
+        const signature = (req.headers['x-wapkit-signature'] ?? req.headers['x-sosync-signature']) as string | undefined;
+        if (!verifySignature(cfg.wapkit.webhookSecret, raw, signature)) {
+          // Never log the secret or the signature itself; only enough to tell "no secret set in
+          // Wapkit" (no header) from "different secret" (header present).
+          log.warn('webhook_rejected', { reason: signature ? 'signature does not match WAPKIT_WEBHOOK_SECRET' : 'no X-Wapkit-Signature header (webhook saved without a secret)' });
+          return send(res, 401, { error: 'invalid signature' });
+        }
+        const event = parseMessageReceived(raw);
+        if (!event) return send(res, 200, { status: 'ignored' }); // other events are fine, just not for us
+        const result = await automation.onMessage(event);
+        return send(res, 200, { status: result });
+      }
+
+      if (req.method === 'POST' && url.pathname.startsWith('/admin/')) {
+        if (!adminAllowed(req, cfg.adminToken)) return send(res, 401, { error: 'unauthorized' });
+        if (url.pathname === '/admin/dealersip-session') {
+          const body = JSON.parse((await readBody(req)) || '{}') as { cookie?: string };
+          if (!body.cookie) return send(res, 400, { error: 'JSON body { "cookie": "ASP.NET_SessionId=..." } required' });
+          const result = await automation.setSession(body.cookie);
+          return send(res, result.ok ? 200 : 400, result);
+        }
+        if (url.pathname === '/admin/login-alert') {
+          return send(res, 200, { sent: await automation.sendLoginAlert() });
+        }
+        if (url.pathname === '/admin/login-link') {
+          if (!remoteLogin) return send(res, 400, { error: 'PUBLIC_URL is not set' });
+          return send(res, 200, { url: remoteLogin.createLink() });
+        }
+        if (url.pathname === '/admin/run') {
+          const n = await automation.resume();
+          return send(res, 200, { scheduled: n });
+        }
+      }
+
+      send(res, 404, { error: 'not found' });
+    } catch (error) {
+      log.error('request_failed', { path: url.pathname, error });
+      send(res, 500, { error: 'internal error' });
+    }
+  });
+}
+
+async function main() {
+  const cfg = loadConfig();
+  for (const p of configProblems(cfg)) log.warn('config_problem', { problem: p });
+  const store = openStore(cfg.redisUrl, cfg.stateFile);
+  const wapkit = new WapkitClient(cfg.wapkit.baseUrl, cfg.wapkit.apiKey);
+  const deps = defaultDeps(cfg, wapkit);
+  const automation = new CarAutomation(cfg, store, deps);
+  // Login link in the "login expired" WhatsApp alert, when this service has a public address.
+  const remoteLogin = cfg.publicUrl
+    ? new RemoteLogin({
+      baseUrl: cfg.dealersip.baseUrl,
+      publicUrl: cfg.publicUrl,
+      headless: cfg.loginBrowserHeadless,
+      saveSession: async (cookie) => (await automation.setSession(cookie)).ok,
+    })
+    : null;
+  if (remoteLogin) deps.loginLink = () => remoteLogin.createLink();
+
+  const resumed = await automation.resume();
+  if (!(await store.get(keys.session))) log.warn('config_problem', { problem: 'No Dealersip session stored yet (POST /admin/dealersip-session or npm run session:set).' });
+  void automation.keepAliveTick();
+  const keepAlive = setInterval(() => void automation.keepAliveTick(), KEEPALIVE_MS);
+
+  const server = createServer(automation, cfg, remoteLogin);
+  server.listen(cfg.port, () => log.info('listening', { port: cfg.port, store: cfg.redisUrl ? 'redis' : cfg.stateFile, resumedBatches: resumed }));
+
+  const shutdown = () => {
+    clearInterval(keepAlive);
+    automation.stop();
+    void remoteLogin?.stop();
+    server.close(() => { void store.close().then(() => process.exit(0)); });
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+}
+
+// Started directly (npm start), not imported by tests.
+if (/[\\/]server\.(ts|js)$/.test(process.argv[1] ?? '')) {
+  main().catch((error) => { log.error('startup_failed', { error }); process.exit(1); });
+}

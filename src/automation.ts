@@ -1,0 +1,547 @@
+// The car-listing automation.
+//
+//   Wapkit webhook (message.received) -> onMessage()
+//     only allowed senders on watched numbers; each message is added to the sender's batch
+//     and a timer runs the batch once the sender has been quiet for BATCH_IDLE_SECONDS
+//     (or at once when they send "done")
+//   processBatch()
+//     1. photos are downloaded from Wapkit (GET /api/v1/media/:id)
+//     2. the AI reads the details card / text and tells car photos from the card
+//     3. "key: value" text wins over the AI; the car is matched to a Dealersip trim
+//     4. anything missing -> the car is kept as "pending" and the dealer is asked for exactly that
+//     5. otherwise the Dealersip record is created, photos uploaded, and the dealer told the result
+//
+// Never posts guessed values. One car per VIN. A lost Dealersip login keeps the batch and posts
+// it after a new login is stored (setSession).
+
+import type { Config } from './config';
+import { isCarSender, normalizePhone } from './config';
+import { keys, type Store } from './store';
+import { log } from './log';
+import type { MessageReceivedEvent, WapkitClient } from './wapkit';
+import {
+  createPurchase, keepAlive, listingUrl, loadPurchaseForm, normalizeSessionCookie, openSession, uploadPhoto,
+  DealersipError, DealersipSessionExpiredError, type DealersipSession,
+} from './dealersip/client';
+import { carTitle, FIELD_PROMPTS, mergeDetails, missingFields, parseKeyValueText, type CarDetails } from './dealersip/parse';
+import { matchTrim, parseTrimOptions, tokens } from './dealersip/trims';
+import { readCarMessages, type VisionImage, type VisionResult } from './dealersip/vision';
+import * as replies from './replies';
+import { carsInBatch, differentCars, identify, modelChoices, priceLooksWrong } from './conflicts';
+import { findRcInText, lookupRc, normalizeRc, rcDetails, type RcInfo } from './dealersip/rc';
+
+const LOCK_MS = 5 * 60_000;
+const BATCH_TTL_MS = 2 * 24 * 3600_000;
+const PENDING_TTL_MS = 2 * 24 * 3600_000;
+
+export interface Sender {
+  botPhoneId: string;
+  from: string;
+  leadId: string;
+}
+
+export interface PendingCar {
+  details: CarDetails;
+  /** Message ids of car photos already received (downloaded again at upload time). */
+  photoMessageIds: string[];
+  askedAt: number;
+}
+
+interface StoredMessage {
+  id: string;
+  type: string;
+  content: string;
+}
+
+export interface Deps {
+  download(messageId: string): Promise<{ bytes: Uint8Array; mimeType: string }>;
+  read: typeof readCarMessages;
+  openDealersip(cookie: string | null): DealersipSession;
+  loadForm: typeof loadPurchaseForm;
+  create: typeof createPurchase;
+  upload: typeof uploadPhoto;
+  lookupRc: typeof lookupRc;
+  /** true/false, or the result with refreshed cookies (see client.keepAlive). */
+  keepAlive(cookie: string | null): Promise<boolean | { ok: boolean; cookie: string | null }>;
+  reply(sender: Sender, text: string): Promise<void>;
+  /** `link`: the login link, put into the fallback template outside the 24-hour window. */
+  alert(text: string, link?: string | null): Promise<void>;
+  /** One-tap login link for the alert (see remote-login.ts); null when not set up. */
+  loginLink?(): string | null;
+  now(): number;
+}
+
+export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
+  return {
+    download: (id) => wapkit.getMedia(id),
+    read: readCarMessages,
+    openDealersip: (cookie) => openSession(cfg.dealersip.baseUrl, cookie),
+    loadForm: loadPurchaseForm,
+    create: createPurchase,
+    upload: uploadPhoto,
+    lookupRc,
+    keepAlive: (cookie) => keepAlive(cfg.dealersip.baseUrl, cookie),
+    async reply(sender, text) { await wapkit.sendText(sender.leadId, sender.botPhoneId, text); },
+    async alert(text, link) {
+      if (!cfg.alertTo || !cfg.wapkit.botPhoneIds[0]) return;
+      const t = cfg.alertTemplate;
+      await wapkit.sendTextTo(cfg.alertTo, cfg.wapkit.botPhoneIds[0], text,
+        t.name ? { name: t.name, language: t.language, params: [link ?? 'npm run session:capture'] } : undefined);
+    },
+    now: () => Date.now(),
+  };
+}
+
+export function isDoneWord(text: string): boolean {
+  return /^\s*(done|post|list|upload|ok done)\s*[.!]*\s*$/i.test(text);
+}
+
+export function isCancelWord(text: string): boolean {
+  return /^\s*(cancel|stop listing|discard)\s*[.!]*\s*$/i.test(text);
+}
+
+/** True when a text is only "key: value" lines (the AI is not needed to read it). */
+function onlyKeyValueLines(text: string): boolean {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.length > 0 && lines.every((l) => /^[a-zA-Z][a-zA-Z _]{0,20}\s*[:=]/.test(l));
+}
+
+function indiaDate(now: number): { iso: string; compact: string } {
+  const iso = new Date(now + 5.5 * 3600_000).toISOString().slice(0, 10);
+  return { iso, compact: iso.slice(2).replace(/-/g, '') };
+}
+
+function senderId(s: Sender): string {
+  return `${s.botPhoneId}|${s.from}|${s.leadId}`;
+}
+
+function parseSender(id: string): Sender | null {
+  const [botPhoneId, from, leadId] = id.split('|');
+  return botPhoneId && from && leadId ? { botPhoneId, from, leadId } : null;
+}
+
+function looksLikeCar(type: string, text: string): boolean {
+  if (type === 'image') return true;
+  if (Object.keys(parseKeyValueText(text)).length > 0) return true;
+  if (findRcInText([text])) return true;
+  return !!identify({ make: text })?.make;
+}
+
+const CAR_FIELDS: Array<keyof CarDetails> = ['make', 'model', 'variant', 'year', 'kilometers', 'price', 'vin', 'registration'];
+function hasCarInfo(d: CarDetails): boolean {
+  return CAR_FIELDS.some((k) => d[k] !== undefined && d[k] !== null && d[k] !== '');
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export class CarAutomation {
+  private readonly timers = new Map<string, NodeJS.Timeout>();
+  private sessionAlive = true;
+
+  constructor(private readonly cfg: Config, private readonly store: Store, private readonly deps: Deps) {}
+
+  // ── Intake ────────────────────────────────────────────────────────────────────────────
+
+  /** Handles one verified message.received event. Returns what happened (for logs/tests). */
+  async onMessage(event: MessageReceivedEvent): Promise<'ignored' | 'queued' | 'done' | 'cancelled'> {
+    const { message, lead } = event.data;
+    const sender: Sender = { botPhoneId: lead.botPhoneId ?? '', from: normalizePhone(lead.phoneNumber), leadId: lead.id };
+    if (message.direction && message.direction !== 'INBOUND') return 'ignored';
+    if (!isCarSender(this.cfg, sender.botPhoneId, sender.from)) return 'ignored';
+
+    const text = message.type === 'text' ? message.content ?? '' : '';
+    if (isCancelWord(text)) {
+      await this.store.del(keys.batch(sender.botPhoneId, sender.from), keys.pending(sender.botPhoneId, sender.from));
+      await this.store.srem(keys.active, senderId(sender));
+      await this.deps.reply(sender, replies.cancelled()).catch((e) => log.warn('reply_failed', { error: e }));
+      log.info('batch_cancelled', { leadId: sender.leadId });
+      return 'cancelled';
+    }
+
+    await this.store.sadd(keys.active, senderId(sender));
+    await this.store.set(keys.last(sender.botPhoneId, sender.from), String(this.deps.now()), { ttlMs: BATCH_TTL_MS });
+    const ackKey = keys.acked(sender.botPhoneId, sender.from);
+    if (isDoneWord(text)) {
+      // Instant answer: reading photos and checking the RC can take a minute.
+      if (await this.store.set(ackKey, '1', { nx: true, ttlMs: 10 * 60_000 })) {
+        await this.deps.reply(sender, replies.checking()).catch((e) => log.warn('reply_failed', { error: e }));
+      }
+      this.schedule(sender, 0, true);
+      return 'done';
+    }
+    const snapshot: StoredMessage = { id: message.id, type: message.type, content: message.content ?? '' };
+    await this.store.set(keys.message(message.id), JSON.stringify(snapshot), { ttlMs: BATCH_TTL_MS });
+    await this.store.rpush(keys.batch(sender.botPhoneId, sender.from), message.id);
+    this.schedule(sender, this.cfg.batchIdleMs);
+    // Instant "received" once per car, only for messages that look like a car (a photo, "key: value"
+    // details, an RC number or a car make): an auto-reply bot's "Thanks for your message" gets none.
+    if (looksLikeCar(message.type, text) && (await this.store.set(ackKey, '1', { nx: true, ttlMs: 10 * 60_000 }))) {
+      await this.deps.reply(sender, replies.received(Math.round(this.cfg.batchIdleMs / 1000))).catch((e) => log.warn('reply_failed', { error: e }));
+    }
+    log.info('message_queued', { leadId: sender.leadId, type: message.type });
+    return 'queued';
+  }
+
+  /** (Re)starts the sender's timer: the batch runs `delayMs` after their last message. */
+  /** `asked`: the dealer sent "done", so a held car is checked and answered even with nothing new. */
+  schedule(sender: Sender, delayMs: number, asked = false) {
+    const id = senderId(sender);
+    clearTimeout(this.timers.get(id));
+    const timer = setTimeout(() => {
+      this.timers.delete(id);
+      this.processBatch(sender, asked).catch((error) => log.error('batch_crashed', { leadId: sender.leadId, error }));
+    }, delayMs);
+    timer.unref?.();
+    this.timers.set(id, timer);
+  }
+
+  /** After a restart: run every open batch (timers are in memory, batches are in the store). */
+  async resume(): Promise<number> {
+    const active = await this.store.smembers(keys.active);
+    let n = 0;
+    for (const id of active) {
+      const sender = parseSender(id);
+      if (!sender) continue;
+      // A run that was cut off by the restart left its lock behind: free it.
+      await this.store.del(keys.lock(sender.botPhoneId, sender.from));
+      if ((await this.store.lrange(keys.batch(sender.botPhoneId, sender.from))).length > 0) {
+        this.schedule(sender, 5_000);
+        n++;
+      }
+    }
+    return n;
+  }
+
+  stop() {
+    for (const t of this.timers.values()) clearTimeout(t);
+    this.timers.clear();
+  }
+
+  // ── Dealersip session ─────────────────────────────────────────────────────────────────
+
+  async getSession(): Promise<string | null> {
+    return this.store.get(keys.session);
+  }
+
+  /** Stores a new Dealersip login cookie after checking it works, then posts waiting cars. */
+  async setSession(cookie: string): Promise<{ ok: boolean; requeued: number; message: string }> {
+    const value = normalizeSessionCookie(cookie);
+    const check = await this.deps.keepAlive(value);
+    if (!(typeof check === 'boolean' ? check : check.ok)) {
+      return { ok: false, requeued: 0, message: 'This Dealersip session does not work (expired or wrong). Log in again and copy a new one.' };
+    }
+    await this.store.set(keys.session, value);
+    this.sessionAlive = true;
+    const waiting = await this.store.smembers(keys.waiting);
+    for (const id of waiting) {
+      const sender = parseSender(id);
+      await this.store.srem(keys.waiting, id);
+      if (sender) this.schedule(sender, 1_000);
+    }
+    log.info('session_stored', { requeued: waiting.length });
+    return { ok: true, requeued: waiting.length, message: 'Session works.' };
+  }
+
+  /** WhatsApp alert with the one-tap login link. Also sent on demand (POST /admin/login-alert). */
+  async sendLoginAlert(): Promise<boolean> {
+    if (!this.cfg.alertTo) { log.warn('login_alert_skipped', { reason: 'ALERT_TO is not set' }); return false; }
+    const link = this.deps.loginLink?.() ?? null;
+    try {
+      await this.deps.alert(replies.loginNeeded(link), link);
+      log.info('login_alert_sent', { to: this.cfg.alertTo });
+      return true;
+    } catch (error) {
+      log.warn('login_alert_failed', { error });
+      return false;
+    }
+  }
+
+  /** Called every few minutes: keeps the login alive; alerts once when it is lost. */
+  async keepAliveTick(): Promise<boolean> {
+    const stored = await this.getSession();
+    const check = await this.deps.keepAlive(stored);
+    const alive = typeof check === 'boolean' ? check : check.ok;
+    // Dealersip issued a new session cookie (e.g. logged back in with "keep me signed in"): keep it.
+    if (alive && typeof check === 'object' && check.cookie && check.cookie !== stored) {
+      await this.store.set(keys.session, check.cookie);
+      log.info('session_refreshed');
+    }
+    if (!alive && this.sessionAlive) {
+      log.error('session_lost', { hint: 'Log in to Dealersip and store the new session (POST /admin/dealersip-session or npm run session:set).' });
+      await this.sendLoginAlert();
+    }
+    if (alive && !this.sessionAlive) log.info('session_restored');
+    this.sessionAlive = alive;
+    return alive;
+  }
+
+  /** RC lookup, cached per RC number: each Dealersip lookup can cost a paid credit. */
+  private async rcInfo(session: DealersipSession, rc: string, formHtml: string): Promise<RcInfo> {
+    const cached = await this.store.get(keys.rc(rc));
+    if (cached) return JSON.parse(cached) as RcInfo;
+    try {
+      const info = await this.deps.lookupRc(session, rc, formHtml);
+      // Found: keep 30 days. Not found: 1 hour. Government service down: not kept, retried next time.
+      if (!info.temporary) await this.store.set(keys.rc(rc), JSON.stringify(info), { ttlMs: info.found ? 30 * 24 * 3600_000 : 3600_000 });
+      log.info('rc_lookup', { rc, found: info.found, temporary: info.temporary, trimId: info.trimId, vin: !!info.vin });
+      return info;
+    } catch (error) {
+      if (error instanceof DealersipSessionExpiredError) throw error;
+      log.warn('rc_lookup_failed', { rc, error });
+      return { rc, found: false, temporary: true, error: 'lookup failed or timed out' }; // not cached: retried next time
+    }
+  }
+
+  // ── Listing ───────────────────────────────────────────────────────────────────────────
+
+  async processBatch(sender: Sender, asked = false): Promise<void> {
+    const { botPhoneId, from, leadId } = sender;
+    const lockKey = keys.lock(botPhoneId, from);
+    const token = `${this.deps.now()}-${Math.random()}`;
+    if (!(await this.store.set(lockKey, token, { nx: true, ttlMs: LOCK_MS }))) {
+      this.schedule(sender, 30_000, asked); // another run for this dealer is in progress
+      return;
+    }
+
+    try {
+      const batchKey = keys.batch(botPhoneId, from);
+      const ids = await this.store.lrange(batchKey);
+      const pendingRaw = await this.store.get(keys.pending(botPhoneId, from));
+      const pending: PendingCar | null = pendingRaw ? JSON.parse(pendingRaw) : null;
+      // Nothing new and no held car: nothing to do. A held car with no new messages ("done") is
+      // checked again, e.g. after a Dealersip model was added or the matching improved.
+      if (ids.length === 0 && !(pending && asked)) return;
+      await this.store.del(keys.acked(botPhoneId, from));
+
+      const messages: StoredMessage[] = [];
+      for (const id of ids) {
+        const raw = await this.store.get(keys.message(id));
+        if (raw) messages.push(JSON.parse(raw));
+      }
+      const texts = messages.filter((m) => m.type === 'text').map((m) => m.content)
+        .concat(messages.filter((m) => m.type === 'image' && !/^📎/.test(m.content)).map((m) => m.content))
+        .filter((t) => t && t.trim());
+      const imageMessages = messages.filter((m) => m.type === 'image').slice(0, this.cfg.maxPhotos + 2);
+
+      const downloaded: Array<{ id: string; bytes: Uint8Array; mimeType: string }> = [];
+      for (const m of imageMessages) {
+        try {
+          downloaded.push({ id: m.id, ...(await this.deps.download(m.id)) });
+        } catch (error) {
+          log.warn('media_download_failed', { leadId, messageId: m.id, error });
+        }
+      }
+
+      const keyValue = mergeDetails(...texts.map(parseKeyValueText));
+      let vision: VisionResult = { details: {}, carPhotoIndexes: [], detailCardIndexes: [] };
+      if (downloaded.length > 0 || texts.some((t) => !onlyKeyValueLines(t))) {
+        const images: VisionImage[] = downloaded.map((d, index) => ({ index, bytes: d.bytes, mimeType: d.mimeType }));
+        vision = await this.deps.read({ texts, images, model: this.cfg.visionModel || undefined });
+      }
+
+      // What this batch says, source by source. Typed "key: value" lines win inside the text part.
+      const parts = (vision.parts ?? []).filter((p) => p.source !== 'text');
+      const textPart = mergeDetails((vision.parts ?? []).find((p) => p.source === 'text')?.details, keyValue);
+      parts.push({ source: 'text', details: textPart });
+
+      // Conflict 1: two different cars in one batch (e.g. a Kia card and a Harrier text).
+      const mixed = carsInBatch(parts);
+      if (mixed.length > 0) {
+        await this.store.lshift(batchKey, ids.length);
+        for (const id of ids) await this.store.del(keys.message(id));
+        await this.deps.reply(sender, replies.mixedCars(mixed.map((c) => c.label)));
+        log.info('mixed_cars', { leadId, cars: mixed.map((c) => c.label) });
+        return;
+      }
+      const sent = identify(textPart) ?? parts.map((p) => identify(p.details)).find(Boolean) ?? null;
+
+      // Conflict 2: a different car while another one waits for details. The new car wins.
+      const notes: string[] = [];
+      let held = pending;
+      if (held && differentCars(identify(held.details), sent)) {
+        notes.push(replies.previousDropped(carTitle(held.details)));
+        log.info('previous_car_dropped', { leadId });
+        held = null;
+      }
+
+      const session = this.deps.openDealersip(await this.getSession());
+      const formHtml = await this.deps.loadForm(session);
+      const trimOptions = parseTrimOptions(formHtml);
+
+      // RC number ("rc: MH12AB1234" or a plate written in the text): Dealersip's RC lookup fills
+      // VIN, make/model/trim, year, fuel, owners and insurance, so the dealer types much less.
+      // No RC written anywhere: use the number plate read from the photos, when all photos that
+      // show a plate agree on one number (a different plate = maybe another car in the picture).
+      const plates = [...new Set(vision.plates ?? [])];
+      const plateRc = plates.length === 1 ? plates[0] : null;
+      const rcNumber = normalizeRc(keyValue.registration) ?? findRcInText(texts) ?? normalizeRc(held?.details.registration) ?? plateRc;
+      if (rcNumber && rcNumber === plateRc && !normalizeRc(held?.details.registration)) notes.push(replies.plateRead(plateRc));
+      const rc = rcNumber ? await this.rcInfo(session, rcNumber, formHtml) : null;
+      let fromRc = rc ? rcDetails(rc) : null;
+      // Conflict 3: the RC belongs to a different car than the one described: use neither guess.
+      const described = sent ?? identify(held?.details);
+      const rcMismatch = !!(rc?.found && differentCars(identify(fromRc), described));
+      if (rcMismatch) {
+        notes.push(replies.rcMismatch(rc!.rc, identify(fromRc)?.label ?? 'different car', described?.label ?? 'different car'));
+        fromRc = null;
+      } else if (rc && !rc.found) {
+        notes.push(rc.temporary ? replies.rcUnavailable(rc.rc) : replies.rcNotFound(rc.rc, rc.error));
+      } else if (rc?.found) {
+        notes.push(replies.rcFound(rc.rc, [rc.trimName ?? rc.makerModel, rc.year, rc.fuel, rc.vin && `VIN ${rc.vin}`].filter(Boolean).join(', ')));
+      }
+      const rcColor = fromRc?.exteriorColor;
+      if (fromRc) delete fromRc.exteriorColor; // RC colour codes ("PEARL_ARCTIC_WHITE") only fill a gap
+
+      // Priority: typed "key: value" > RC record > AI reading > held car > defaults.
+      const details = mergeDetails(
+        this.cfg.dealersip.defaultInteriorColor ? { interiorColor: this.cfg.dealersip.defaultInteriorColor } : null,
+        held?.details,
+        vision.details,
+        fromRc,
+        keyValue,
+      );
+      if (!details.exteriorColor && rcColor) details.exteriorColor = rcColor;
+      if (rcMismatch) delete details.registration;
+      else if (rcNumber) details.registration = rcNumber; // "MH 12 AB 1234" -> "MH12AB1234"
+      // A corrected model ("model: Mahindra Thar LX") drops the variant read for the old model.
+      if (keyValue.model && !keyValue.variant) delete details.variant;
+      // Conflict 4: a price that cannot be right (Rs 100, Rs 50 crore) is never posted.
+      if (priceLooksWrong(details.price)) {
+        notes.push(replies.priceLooksWrong(details.price!));
+        delete details.price;
+      }
+
+      // Conflict 6: a photo whose badge shows another make (a Kia photo with a Tata Harrier) is not
+      // put on this listing; the dealer is told.
+      const carMake = identify(details)?.make;
+      const otherMake = new Set((vision.parts ?? [])
+        .filter((p) => p.source === 'photo' && p.index !== undefined && carMake && identify(p.details)?.make && identify(p.details)!.make !== carMake)
+        .map((p) => p.index!));
+      if (otherMake.size > 0) {
+        const labels = [...new Set([...otherMake].map((i) => identify((vision.parts ?? []).find((p) => p.index === i)!.details)?.label).filter(Boolean))];
+        const label = labels.length > 0 ? labels.join(' or ') : 'another car';
+        notes.push(replies.photosNotUsed(otherMake.size, label));
+      }
+      const newPhotos = vision.carPhotoIndexes.filter((i) => !otherMake.has(i)).map((i) => downloaded[i]).filter(Boolean);
+      const photoIds = Array.from(new Set([...(held?.photoMessageIds ?? []), ...newPhotos.map((p) => p.id)])).slice(0, this.cfg.maxPhotos);
+      // "model: Hyundai Alcazar ..." after an earlier Maruti car: the new model names another make,
+      // so the old make must not stick to it.
+      if (keyValue.model && !keyValue.make && details.make) {
+        const first = tokens(keyValue.model)[0];
+        const makes = new Set(trimOptions.map((o) => tokens(o.name)[0]));
+        if (first && makes.has(first) && !tokens(details.make).includes(first)) delete details.make;
+      }
+      // Dealersip resolves the RC to its own trim; a "model:" typed by the dealer still overrides it.
+      let trim = null as ReturnType<typeof matchTrim>;
+      if (rc?.trimId && !rcMismatch && !keyValue.model) {
+        trim = { trim: trimOptions.find((o) => o.id === rc.trimId) ?? { id: rc.trimId, name: rc.trimName ?? '' }, score: 100 };
+        delete details.variant;
+      } else {
+        trim = matchTrim(trimOptions, details);
+      }
+      const title = carTitle(details);
+      const missing = missingFields(details, !!trim);
+
+      // Bot-to-bot loop guard: the sender's phone may run its own auto-reply bot ("Thanks for your
+      // message..."). Never answer a batch that holds no car, and never repeat the same question
+      // when nothing new arrived, unless the dealer explicitly sent "done".
+      const nothingFound = !held && newPhotos.length === 0 && !hasCarInfo(details);
+      const nothingNew = !!held && !asked && sameJson(held.details, details) && sameJson(held.photoMessageIds, photoIds);
+      if (missing.length > 0 && (nothingFound || nothingNew)) {
+        await this.store.lshift(batchKey, ids.length);
+        for (const id of ids) await this.store.del(keys.message(id));
+        if (nothingFound && (await this.store.lrange(batchKey)).length === 0) await this.store.srem(keys.active, senderId(sender));
+        log.info(nothingFound ? 'ignored_no_car' : 'ignored_nothing_new', { leadId, messages: ids.length });
+        return;
+      }
+
+      if (missing.length > 0) {
+        const car: PendingCar = { details, photoMessageIds: photoIds, askedAt: this.deps.now() };
+        await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(car), { ttlMs: PENDING_TTL_MS });
+        await this.store.lshift(batchKey, ids.length);
+        await this.deps.reply(sender, replies.missingDetails({
+          title, missing, notes,
+          modelChoices: missing.includes('model') ? modelChoices(trimOptions, details) : [],
+          modelGiven: !!(details.make || details.model),
+          suggestRc: !rcNumber,
+        }));
+        log.info('waiting_for_details', { leadId, missing });
+        return;
+      }
+
+      // Conflict 5: the dealer sent a correction while this run was reading: read again first.
+      if ((await this.store.lrange(batchKey)).length > ids.length) {
+        log.info('rerun_for_new_messages', { leadId });
+        this.schedule(sender, 0, asked);
+        return;
+      }
+
+      const vin = details.vin!.toUpperCase();
+      if (await this.store.sismember(keys.vins, vin)) {
+        await this.store.del(keys.pending(botPhoneId, from));
+        await this.store.lshift(batchKey, ids.length);
+        await this.store.srem(keys.active, senderId(sender));
+        await this.deps.reply(sender, replies.alreadyListed(title, vin));
+        return;
+      }
+
+      // Stock number "W" + yymmdd + 3-digit counter = 10 chars (Dealersip's limit). Dealersip refuses
+      // a number it already has (e.g. after the counter was reset), so try the next one.
+      const day = indiaDate(this.deps.now());
+      let stockNumber = '';
+      let pid = 0;
+      for (let attempt = 0; ; attempt++) {
+        const n = await this.store.incr(keys.stock(day.compact));
+        stockNumber = `W${day.compact}${String(n % 1000).padStart(3, '0')}`;
+        try {
+          pid = await this.deps.create(session, this.cfg.dealersip, { details, trimId: trim!.trim.id, stockNumber, purchaseDate: day.iso }, formHtml);
+          break;
+        } catch (error) {
+          const duplicate = error instanceof DealersipError && /duplicate stock number/i.test(error.message);
+          if (!duplicate || attempt >= 30) throw error;
+        }
+      }
+      // The car now exists in Dealersip: clear the batch first so nothing can post it twice.
+      await this.store.sadd(keys.vins, vin);
+      await this.store.del(keys.pending(botPhoneId, from));
+      await this.store.lshift(batchKey, ids.length);
+      if ((await this.store.lrange(batchKey)).length === 0) await this.store.srem(keys.active, senderId(sender));
+
+      const inMemory = new Map(newPhotos.map((p) => [p.id, p]));
+      let uploaded = 0;
+      for (const [i, id] of photoIds.entries()) {
+        try {
+          const photo = inMemory.get(id) ?? { id, ...(await this.deps.download(id)) };
+          const ext = /png/i.test(photo.mimeType) ? 'png' : 'jpg';
+          await this.deps.upload(session, pid, photo.bytes, `${stockNumber}-${i + 1}.${ext}`, photo.mimeType);
+          uploaded++;
+        } catch (error) {
+          log.warn('photo_upload_failed', { leadId, pid, messageId: id, error });
+        }
+      }
+      for (const id of ids) await this.store.del(keys.message(id));
+
+      const link = listingUrl(this.cfg.dealersip.siteUrl, details.make, trim!.trim.name, pid);
+      await this.deps.reply(sender, replies.listed({
+        trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
+        color: details.exteriorColor, rc: details.registration, pid, uploaded, photos: photoIds.length, link,
+        notes: notes.filter((n) => !n.startsWith('*From RC')),
+      }));
+      log.info('listed', { leadId, pid, trimId: trim!.trim.id, photos: uploaded });
+    } catch (error) {
+      if (error instanceof DealersipSessionExpiredError) {
+        await this.store.sadd(keys.waiting, senderId(sender));
+        log.error('session_expired_batch_waiting', { leadId });
+        if (this.sessionAlive) await this.keepAliveTick();
+        return;
+      }
+      log.error('listing_failed', { leadId, error, detail: error instanceof DealersipError ? error.detail : undefined });
+      await this.deps.reply(sender, replies.systemError())
+        .catch(() => {});
+    } finally {
+      if ((await this.store.get(lockKey)) === token) await this.store.del(lockKey);
+    }
+  }
+}

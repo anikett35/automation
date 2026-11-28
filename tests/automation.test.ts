@@ -1,0 +1,773 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { isCarSender, loadConfig, samePhone, type Config } from '../src/config';
+import { FileStore, MemoryStore, keys } from '../src/store';
+import { parseMessageReceived, verifySignature, WapkitClient, type MessageReceivedEvent } from '../src/wapkit';
+import { mergeDetails, missingFields, parseIndianNumber, parseKeyValueText } from '../src/dealersip/parse';
+import { matchTrim, parseTrimOptions, type TrimOption } from '../src/dealersip/trims';
+import { findRcInText, makeFromTrim, normalizeRc, parseRcResponse, rcDetails } from '../src/dealersip/rc';
+import { parseImageReading, readCarMessages, type VisionProvider } from '../src/dealersip/vision';
+import { buildPurchaseFields, DealersipError, DealersipSessionExpiredError, extractToken, listingUrl, keepAlive, normalizeSessionCookie } from '../src/dealersip/client';
+import { CarAutomation, type Deps, type Sender } from '../src/automation';
+import { createServer } from '../src/server';
+import { RemoteLogin } from '../src/remote-login';
+
+const BOT = '1275683485624949';
+const DEALER = '919800000001';
+const SECRET = 'whsec_test';
+
+function cfg(overrides: Partial<Config> = {}): Config {
+  const base = loadConfig({
+    WAPKIT_BOT_PHONE_IDS: BOT, ALLOWED_SENDERS: DEALER, WAPKIT_WEBHOOK_SECRET: SECRET,
+    WAPKIT_API_KEY: 'key', ADMIN_TOKEN: 'admintoken', BATCH_IDLE_SECONDS: '180', DEALERSIP_SITE_URL: 'https://capitalcars.in',
+  });
+  return { ...base, ...overrides };
+}
+
+const TRIMS: TrimOption[] = [
+  { id: 854, name: 'Maruti Suzuki Ciaz ZXI BSIV' },
+  { id: 362, name: 'Maruti Suzuki Ciaz ZETA' },
+  { id: 363, name: 'Maruti Suzuki Ciaz ZETA (DIESEL)' },
+  { id: 109, name: 'Ford Figo TITANIUM' },
+  { id: 148, name: 'Ford Figo TITANIUM DIESEL' },
+  { id: 745, name: 'Mahindra Thar LX OPT (DIESEL)' },
+];
+const FORM_HTML = `<form><input name="__RequestVerificationToken" type="hidden" value="tok123" />
+<select name="intTrimID"><option value="">Select</option>${TRIMS.map((t) => `<option value="${t.id}" >${t.name}</option>`).join('')}</select></form>`;
+
+function event(id: string, type: string, content: string, from = DEALER, bot = BOT): MessageReceivedEvent {
+  return {
+    event: 'message.received',
+    timestamp: '2026-11-23T08:00:00Z',
+    data: {
+      message: { id, leadId: 'lead1', direction: 'INBOUND', channel: 'whatsapp', content, type, createdAt: null },
+      lead: { id: 'lead1', phoneNumber: from, botPhoneId: bot, name: null },
+    },
+  };
+}
+
+// ── config / wapkit ─────────────────────────────────────────────────────────────────────
+
+describe('config', () => {
+  it('matches numbers with or without country code', () => {
+    expect(samePhone('+91 98000 00001', '9800000001')).toBe(true);
+    expect(samePhone('919800000001', '919800000002')).toBe(false);
+  });
+  it('only allowed senders on watched numbers', () => {
+    const c = cfg();
+    expect(isCarSender(c, BOT, '+91 98000 00001')).toBe(true);
+    expect(isCarSender(c, BOT, '919999999999')).toBe(false);
+    expect(isCarSender(c, 'other', DEALER)).toBe(false);
+    expect(isCarSender(cfg({ allowedSenders: [] }), BOT, DEALER)).toBe(false);
+  });
+});
+
+describe('wapkit webhook', () => {
+  const body = JSON.stringify(event('m1', 'text', 'hi'));
+  const sig = crypto.createHmac('sha256', SECRET).update(body).digest('hex');
+  it('accepts only the right signature', () => {
+    expect(verifySignature(SECRET, body, sig)).toBe(true);
+    expect(verifySignature(SECRET, body + ' ', sig)).toBe(false);
+    expect(verifySignature(SECRET, body, 'abc')).toBe(false);
+    expect(verifySignature('', body, sig)).toBe(false);
+    expect(verifySignature(SECRET, body, undefined)).toBe(false);
+  });
+  it('parses message.received and ignores other events', () => {
+    expect(parseMessageReceived(body)?.data.message.id).toBe('m1');
+    expect(parseMessageReceived(JSON.stringify({ event: 'lead.created', data: {} }))).toBeNull();
+    expect(parseMessageReceived('not json')).toBeNull();
+  });
+  it('client calls the media and send endpoints with the API key', async () => {
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/media/')) return new Response(new Uint8Array([7]), { headers: { 'content-type': 'image/png' } });
+      return new Response(JSON.stringify({ ok: true, init: init?.body }), { status: 200 });
+    });
+    const c = new WapkitClient('https://wapkit.test', 'k1', fetcher as unknown as typeof fetch);
+    expect(await c.getMedia('abc')).toEqual({ bytes: new Uint8Array([7]), mimeType: 'image/png' });
+    await c.sendText('lead1', BOT, 'hello');
+    expect(fetcher.mock.calls[0][0]).toBe('https://wapkit.test/api/v1/media/abc');
+    expect((fetcher.mock.calls[0][1] as RequestInit).headers).toMatchObject({ Authorization: 'Bearer k1' });
+    expect(JSON.parse(String((fetcher.mock.calls[1][1] as RequestInit).body))).toEqual({ leadId: 'lead1', botPhoneId: BOT, type: 'text', text: 'hello' });
+  });
+});
+
+// ── parsing / trims / vision / dealersip form ──────────────────────────────────────────
+
+describe('parse', () => {
+  it('reads Indian number shorthand', () => {
+    expect(parseIndianNumber('58K')).toBe(58000);
+    expect(parseIndianNumber('5.5 lakh')).toBe(550000);
+    expect(parseIndianNumber('₹12,50,000')).toBe(1250000);
+    expect(parseIndianNumber('1.2 cr')).toBe(12000000);
+    expect(parseIndianNumber('22.000')).toBe(22000);
+    expect(parseIndianNumber('📞 20.75.000')).toBe(2075000);
+    expect(parseIndianNumber('4.25 lakh')).toBe(425000);
+    expect(parseIndianNumber('no number')).toBeUndefined();
+  });
+  it('reads key: value text', () => {
+    expect(parseKeyValueText('Price: 6.5 lakh\nkm: 58K\nvin: ma3 erlf1s00123456\nyear: 2014 model\ncolour: Black\nfoo: bar'))
+      .toEqual({ price: 650000, kilometers: 58000, vin: 'MA3ERLF1S00123456', year: 2014, exteriorColor: 'Black' });
+  });
+  it('later sources win; empty values never overwrite', () => {
+    expect(mergeDetails({ price: 1, model: 'A' }, { price: 2 }, { model: '' })).toEqual({ price: 2, model: 'A' });
+  });
+  it('lists missing required fields', () => {
+    expect(missingFields({ year: 2020 }, false)).toEqual(['model', 'kilometers', 'price', 'exteriorColor', 'interiorColor', 'vin']);
+  });
+});
+
+describe('trims', () => {
+  it('parses the trim select', () => expect(parseTrimOptions(FORM_HTML)).toEqual(TRIMS));
+  it('matches make + model + variant (+ fuel)', () => {
+    expect(matchTrim(TRIMS, { make: 'Maruti Suzuki', model: 'Ciaz', variant: 'ZXI' })?.trim.id).toBe(854);
+    expect(matchTrim(TRIMS, { make: 'Ford', model: 'Figo', variant: 'Titanium', fuel: 'Diesel' })?.trim.id).toBe(148);
+  });
+  it('ignores year, fuel and gearbox words dealers put in the model', () => {
+    const balenos: TrimOption[] = [
+      { id: 394, name: 'Maruti Suzuki Baleno DELTA' },
+      { id: 395, name: 'Maruti Suzuki Baleno DELTA (CNG)' },
+      { id: 398, name: 'Maruti Suzuki Baleno DELTA (CVT)' },
+      { id: 396, name: 'Maruti Suzuki Baleno ZETA' },
+    ];
+    expect(matchTrim(balenos, { make: 'Maruti Suzuki', model: '2016 Maruti Suzuki Baleno Delta Petrol', fuel: 'Petrol' })?.trim.id).toBe(394);
+    expect(matchTrim(balenos, { model: 'Baleno Delta CNG' })?.trim.id).toBe(395);
+    expect(matchTrim(balenos, { model: 'Baleno Delta CVT' })?.trim.id).toBe(398);
+    expect(matchTrim(balenos, { make: 'Maruti', model: 'Baleno MT 2016' })).toBeNull(); // which variant? ask
+  });
+  it('refuses unknown models and guessed variants', () => {
+    expect(matchTrim(TRIMS, { make: 'Kia', model: 'Seltos', variant: 'HTX+' })).toBeNull();
+    expect(matchTrim(TRIMS, { make: 'Mahindra', model: 'Thar Roxx', variant: 'AX7L' })).toBeNull();
+    expect(matchTrim(TRIMS, { make: 'Maruti Suzuki', model: 'Ciaz', variant: 'Alpha' })).toBeNull();
+  });
+});
+
+describe('vision', () => {
+  it('cleans a reading; unknown kinds count as car photos', () => {
+    expect(parseImageReading({ kind: 'details_card', details: { model: 'Ciaz', kilometers: '58K' } })).toEqual({ kind: 'details_card', details: { model: 'Ciaz', kilometers: 58000 } });
+    expect(parseImageReading({ kind: 'banana' }).kind).toBe('car_photo');
+  });
+  it('card details beat photo guesses; the card is not a photo', async () => {
+    const answers = [
+      '{"kind":"details_card","details":{"make":"Maruti Suzuki","model":"Ciaz","variant":"ZXI","year":2014}}',
+      '```json\n{"kind":"car_photo","details":{"exteriorColor":"Black","make":"Suzuki"}}\n```',
+      'not json',
+    ];
+    const provider = { provider: 't', model: 'm', client: { chat: { completions: { create: vi.fn(async () => ({ choices: [{ message: { content: answers.shift() } }] })) } } } } as unknown as VisionProvider;
+    const img = (index: number) => ({ index, bytes: new Uint8Array([1]), mimeType: 'image/jpeg' });
+    const r = await readCarMessages({ texts: [], images: [img(0), img(1), img(2)] }, provider);
+    expect(r.details).toEqual({ make: 'Maruti Suzuki', model: 'Ciaz', variant: 'ZXI', year: 2014, exteriorColor: 'Black' });
+    expect(r.detailCardIndexes).toEqual([0]);
+    expect(r.carPhotoIndexes).toEqual([1, 2]);
+  });
+});
+
+describe('dealersip form', () => {
+  it('builds the 48 purchase fields with the Capital Cars seller', () => {
+    const f = buildPurchaseFields(cfg().dealersip, { details: { price: 650000, kilometers: 58000, year: 2014, vin: 'MA3ERLF1S00123456', exteriorColor: 'Black', interiorColor: 'Beige' }, trimId: 854, stockNumber: 'W261123001', purchaseDate: '2026-11-23' }, extractToken(FORM_HTML));
+    expect(f).toMatchObject({ __RequestVerificationToken: 'tok123', intSellerPartyId: '1', vcSellerName: 'Capital Cars', intTrimID: '854', decMaximumSellingPrice: '715000' });
+    expect(Object.keys(f)).toHaveLength(48);
+  });
+  it('builds the public link and normalises the session cookie', () => {
+    expect(listingUrl('https://capitalcars.in/', 'Maruti Suzuki', 'Maruti Suzuki Ciaz ZXI BSIV', 185)).toBe('https://capitalcars.in/VehicleDetail/Maruti-Suzuki/Ciaz/stock-185');
+    expect(listingUrl('', 'Kia', 'Kia Seltos', 1)).toBeNull();
+    expect(normalizeSessionCookie('abc')).toBe('ASP.NET_SessionId=abc');
+    expect(normalizeSessionCookie(' ASP.NET_SessionId=abc ')).toBe('ASP.NET_SessionId=abc');
+  });
+});
+
+// ── store ───────────────────────────────────────────────────────────────────────────────
+
+describe('store', () => {
+  it('file store keeps state across restarts', async () => {
+    const file = path.join(os.tmpdir(), `carlist-test-${Date.now()}.json`);
+    const a = new FileStore(file);
+    await a.rpush('l', 'x', 'y');
+    await a.sadd('s', 'v');
+    expect(await a.set('n', '1', { nx: true })).toBe(true);
+    expect(await a.set('n', '2', { nx: true })).toBe(false);
+    const b = new FileStore(file);
+    expect(await b.lrange('l')).toEqual(['x', 'y']);
+    expect(await b.sismember('s', 'v')).toBe(true);
+    await b.lshift('l', 1);
+    expect(await b.lrange('l')).toEqual(['y']);
+    fs.unlinkSync(file);
+  });
+  it('expires keys', async () => {
+    const s = new MemoryStore();
+    await s.set('k', 'v', { ttlMs: -1 });
+    expect(await s.get('k')).toBeNull();
+  });
+});
+
+// ── automation (intake + listing) ───────────────────────────────────────────────────────
+
+describe('automation', () => {
+  let store: MemoryStore;
+  let replies: string[];
+  let acks: string[]; // the instant "Received" / "Checking" replies
+  let created: Array<Record<string, any>>;
+  let uploads: string[];
+  const sender: Sender = { botPhoneId: BOT, from: DEALER, leadId: 'lead1' };
+
+  function deps(vision: { details: Record<string, unknown>; carPhotoIndexes: number[] }, overrides: Partial<Deps> = {}): Deps {
+    return {
+      download: async (id) => ({ bytes: new Uint8Array([id.length]), mimeType: 'image/jpeg' }),
+      read: vi.fn(async () => ({ ...vision, detailCardIndexes: [] })) as unknown as Deps['read'],
+      openDealersip: (cookie) => { if (!cookie) throw new DealersipSessionExpiredError(); return {} as any; },
+      loadForm: async () => FORM_HTML,
+      create: vi.fn(async (_s, _c, input) => { created.push(input); return 501; }) as unknown as Deps['create'],
+      upload: vi.fn(async (_s, _pid, _b, name) => { uploads.push(name); }) as unknown as Deps['upload'],
+      lookupRc: vi.fn(async (_s, rc) => ({ rc, found: false, error: 'RC not found' })) as unknown as Deps['lookupRc'],
+      keepAlive: async (cookie) => cookie === 'ASP.NET_SessionId=good',
+      reply: async (_s, text) => { (/^\*(Received|Checking your car now)\.\*/.test(text) ? acks : replies).push(text); },
+      alert: async () => {},
+      now: () => Date.parse('2026-11-23T08:00:00Z'),
+      ...overrides,
+    };
+  }
+
+  beforeEach(async () => {
+    store = new MemoryStore();
+    await store.set(keys.session, 'ASP.NET_SessionId=good');
+    replies = []; acks = []; created = []; uploads = [];
+  });
+
+  it('queues allowed dealer messages and ignores everyone else', async () => {
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
+    expect(await a.onMessage(event('m1', 'image', '📎 Image received'))).toBe('queued');
+    expect(await a.onMessage(event('m2', 'image', 'x', '919999999999'))).toBe('ignored');
+    expect(await a.onMessage(event('m3', 'image', 'x', DEALER, 'other-bot'))).toBe('ignored');
+    expect(await store.lrange(keys.batch(BOT, DEALER))).toEqual(['m1']);
+    a.stop();
+  });
+
+  it('asks for missing details, keeps the car, then posts it when the dealer answers', async () => {
+    const card = { details: { make: 'Maruti Suzuki', model: 'Ciaz', variant: 'ZXI', year: 2014, exteriorColor: 'Black' }, carPhotoIndexes: [1, 2] };
+    const a = new CarAutomation(cfg(), store, deps(card));
+    for (const id of ['card', 'p1', 'p2']) await a.onMessage(event(id, 'image', '📎 Image received'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created).toHaveLength(0);
+    expect(replies[0]).toMatch(/km:[\s\S]*price:[\s\S]*interior:[\s\S]*vin:/);
+    expect(JSON.parse((await store.get(keys.pending(BOT, DEALER)))!).photoMessageIds).toEqual(['p1', 'p2']);
+
+    const b = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
+    await b.onMessage(event('t1', 'text', 'km: 66K\nprice: 4.5 lakh\nvin: MA3ERLF1S00123456\ninterior: Beige'));
+    b.stop();
+    await b.processBatch(sender);
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ trimId: 854, stockNumber: 'W261123001', purchaseDate: '2026-11-23' });
+    expect(created[0].details).toMatchObject({ kilometers: 66000, price: 450000, interiorColor: 'Beige' });
+    expect(uploads).toEqual(['W261123001-1.jpg', 'W261123001-2.jpg']);
+    expect(replies[1]).toContain('*Car listed on the website*');
+    expect(replies[1]).toContain('*Car:* Maruti Suzuki Ciaz ZXI BSIV');
+    expect(replies[1]).toContain('*Price:* Rs 4,50,000');
+    expect(replies[1]).toContain('https://capitalcars.in/VehicleDetail/Maruti-Suzuki/Ciaz/stock-501');
+    expect(await store.get(keys.pending(BOT, DEALER))).toBeNull();
+  });
+
+  it('a corrected model drops the old variant', async () => {
+    await store.set(keys.pending(BOT, DEALER), JSON.stringify({ details: { make: 'Mahindra', model: 'Thar Roxx', variant: 'AX7L', year: 2026, kilometers: 22000, price: 2075000, exteriorColor: 'White', fuel: 'Diesel' }, photoMessageIds: [], askedAt: 1 }));
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
+    await a.onMessage(event('t1', 'text', 'model: Thar LX\ninterior: Black\nvin: TESTTHAR0000SIM01'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created[0]).toMatchObject({ trimId: 745 });
+    expect(created[0].details.variant).toBeUndefined();
+  });
+
+  it('skips stock numbers Dealersip already has', async () => {
+    let calls = 0;
+    const create = vi.fn(async (_s, _c, input) => {
+      calls++;
+      if (calls < 3) throw new DealersipError('Dealersip rejected the listing: Duplicate stock number. If stock number is not available then it can be left empty.');
+      created.push(input);
+      return 502;
+    }) as unknown as Deps['create'];
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }, { create }));
+    await a.onMessage(event('t1', 'text', 'make: Maruti Suzuki\nmodel: Ciaz ZXI\nyear: 2014\nkm: 66000\nprice: 450000\ncolor: Black\ninterior: Beige\nvin: MA3ERLF1S00123499'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created[0].stockNumber).toBe('W261123003');
+    expect(replies[0]).toContain('*Stock no:* 502');
+    expect(created[0].stockNumber).toBe('W261123003');
+  });
+
+  it('"done" re-checks a held car without new messages', async () => {
+    await store.set(keys.pending(BOT, DEALER), JSON.stringify({ details: { make: 'Maruti Suzuki', model: 'Ciaz ZXI', year: 2014, kilometers: 66000, price: 450000, exteriorColor: 'Black', interiorColor: 'Beige', vin: 'MA3ERLF1S00120001' }, photoMessageIds: [], askedAt: 1 }));
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
+    expect(await a.onMessage(event('t9', 'text', 'done'))).toBe('done');
+    a.stop();
+    await a.processBatch(sender, true);
+    expect(created).toHaveLength(1);
+  });
+
+  it('does not answer an auto-reply bot: no car in the batch, or nothing new for a held car', async () => {
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
+    await a.onMessage(event('b1', 'text', 'Thanks for your message. Could you tell me a little more about what you need?'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(replies).toHaveLength(0);
+
+    const held = { details: { make: 'Tata', model: 'Harrier', year: 2023, kilometers: 46000, exteriorColor: 'Black', interiorColor: 'Red' }, photoMessageIds: ['p1'], askedAt: 1 };
+    await store.set(keys.pending(BOT, DEALER), JSON.stringify(held));
+    await a.onMessage(event('b2', 'text', "Thanks for your patience. I'm passing this to a teammate."));
+    a.stop();
+    await a.processBatch(sender); // timer run: nothing new -> silent
+    await a.processBatch(sender); // stale timer with an empty batch -> silent
+    expect(replies).toHaveLength(0);
+    await a.processBatch(sender, true); // dealer sent "done" -> asked again
+    expect(replies).toHaveLength(1);
+    expect(replies[0]).toContain('Not listed yet');
+  });
+
+  it('fills a car from its RC number: only rc, price, km and photos needed; lookup cached', async () => {
+    const lookup = vi.fn(async (_s: unknown, rc: string) => parseRcResponse(rc, RC_SAMPLE));
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [0] }, { lookupRc: lookup as unknown as Deps['lookupRc'] }));
+    await a.onMessage(event('r1', 'text', `rc: MH 12 AB 1234
+interior: Black
+price: 350000
+km: 60000`));
+    await a.onMessage(event('r2', 'image', '📎 Image received'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ trimId: 394, details: { vin: 'MA3TESTVIN0000001', year: 2019, fuel: 'Petrol', registration: 'MH12AB1234', exteriorColor: 'Pearl Arctic White', price: 350000 } });
+    expect(replies[0]).toContain('*RC:* MH12AB1234');
+
+    // Same RC again (e.g. a retry): no second paid lookup.
+    await store.srem(keys.vins, 'MA3TESTVIN0000001');
+    await a.onMessage(event('r3', 'text', `rc: MH12AB1234
+interior: Black
+price: 360000
+km: 61000
+color: White`));
+    a.stop();
+    await a.processBatch(sender);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(created[1]).toMatchObject({ details: { exteriorColor: 'White', price: 360000 } });
+  });
+
+  it('a typed model overrides the RC trim; an unknown RC is reported and the car is held', async () => {
+    const lookup = vi.fn(async (_s: unknown, rc: string) => rc === 'MH12AB1234' ? parseRcResponse(rc, RC_SAMPLE) : { rc, found: false, error: 'RC not found' });
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }, { lookupRc: lookup as unknown as Deps['lookupRc'] }));
+    await a.onMessage(event('u1', 'text', `rc: MH31ZZ0001
+price: 450000
+km: 66000`));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created).toHaveLength(0);
+    expect(replies[0]).toContain('*RC MH31ZZ0001 not found.*');
+
+    await store.del(keys.pending(BOT, DEALER));
+    await a.onMessage(event('u2', 'text', `rc: MH12AB1234
+model: Maruti Suzuki Ciaz ZXI
+interior: Black
+price: 450000
+km: 66000`));
+    a.stop();
+    await a.processBatch(sender);
+    // RC MH12AB1234 is a Maruti Baleno, the dealer typed a Maruti Ciaz: a conflict, nothing is posted.
+    expect(created).toHaveLength(0);
+    expect(replies[1]).toContain('*RC and car do not match.*');
+  });
+
+  it('two different cars in one batch: nothing is posted, the dealer is asked to send one at a time', async () => {
+    const vision = {
+      details: { make: 'Tata', model: 'Harrier' }, carPhotoIndexes: [0],
+      parts: [
+        { source: 'card', index: 1, details: { make: 'Kia', model: 'Seltos HTX+', year: 2021 } },
+        { source: 'text', details: { make: 'Tata', model: 'Harrier Dark Edition', year: 2023 } },
+      ],
+    };
+    const a = new CarAutomation(cfg(), store, deps(vision as any));
+    await a.onMessage(event('m1', 'image', '📎 Image received'));
+    await a.onMessage(event('m2', 'image', '📎 Image received'));
+    await a.onMessage(event('m3', 'text', 'TATA HARRIER DARK EDITION 2023'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created).toHaveLength(0);
+    expect(replies[0]).toContain('*Two different cars found*');
+    expect(replies[0]).toMatch(/Kia[\s\S]*Tata|Tata[\s\S]*Kia/);
+    expect(await store.lrange(keys.batch(BOT, DEALER))).toEqual([]);
+  });
+
+  it('a different car while one is held: the held car is dropped and the dealer is told', async () => {
+    await store.set(keys.pending(BOT, DEALER), JSON.stringify({ details: { make: 'Maruti Suzuki', model: 'Baleno', year: 2016, price: 350000 }, photoMessageIds: ['old1'], askedAt: 1 }));
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
+    await a.onMessage(event('n1', 'text', 'model: Maruti Suzuki Ciaz ZXI\nyear: 2014\nkm: 66000\nprice: 450000\ncolor: Black\ninterior: Beige\nvin: MA3ERLF1S00777777'));
+    a.stop();
+    await a.processBatch(sender);
+    // Same make, different model: a new car. Its own details are complete, so it is posted alone.
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ trimId: 854 });
+    expect(uploads).toEqual([]); // the Baleno photo is not put on the Ciaz
+    expect(replies[0]).toContain('*Previous car not listed:* 2016 Maruti Suzuki Baleno');
+  });
+
+  it('a price that cannot be right is never posted', async () => {
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
+    await a.onMessage(event('p1', 'text', 'model: Maruti Suzuki Ciaz ZXI\nyear: 2014\nkm: 66000\nprice: 100\ncolor: Black\ninterior: Beige\nvin: MA3ERLF1S00888888'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created).toHaveLength(0);
+    expect(replies[0]).toContain('*Price looks wrong:* Rs 100');
+    await a.onMessage(event('p2', 'text', 'price: 1850000'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created[0].details.price).toBe(1850000);
+  });
+
+  it('a message that arrives while the car is being read is included before posting', async () => {
+    let a: CarAutomation;
+    const read = vi.fn(async () => {
+      // The dealer corrects the price while the AI is reading.
+      if (read.mock.calls.length === 1) await a.onMessage(event('late', 'text', 'price: 480000'));
+      return { details: {}, carPhotoIndexes: [], detailCardIndexes: [] };
+    });
+    a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }, { read: read as unknown as Deps['read'] }));
+    await a.onMessage(event('e1', 'text', 'Maruti Suzuki Ciaz ZXI 2014 for sale\nmodel: Maruti Suzuki Ciaz ZXI\nyear: 2014\nkm: 66000\nprice: 450000\ncolor: Black\ninterior: Beige\nvin: MA3ERLF1S00999999'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created).toHaveLength(0); // not posted with the old price
+    a.stop();
+    await a.processBatch(sender);
+    expect(created).toHaveLength(1);
+    expect(created[0].details.price).toBe(480000);
+  });
+
+  it('RC service down: not cached, checked again on "done"', async () => {
+    let calls = 0;
+    const lookup = vi.fn(async (_s: unknown, rc: string) => (++calls === 1
+      ? parseRcResponse(rc, { status: 'error', message: "Government's RC Verification is down. Please try after some time." })
+      : parseRcResponse(rc, RC_SAMPLE)));
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }, { lookupRc: lookup as unknown as Deps['lookupRc'] }));
+    await a.onMessage(event('d1', 'text', 'rc: MH12AB1234\nprice: 350000\nkm: 60000\ninterior: Black'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created).toHaveLength(0);
+    expect(replies[0]).toContain('*RC check not available right now*');
+    expect(await store.get(keys.rc('MH12AB1234'))).toBeNull();
+    await a.processBatch(sender, true); // dealer sends "done"
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(created[0]).toMatchObject({ trimId: 394 });
+  });
+
+  it('instant "Received" once per car, never to an auto-reply bot', async () => {
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
+    await a.onMessage(event('q0', 'text', 'Thanks for your message. Could you tell me a little more?'));
+    expect(acks).toHaveLength(0);
+    await a.onMessage(event('q1', 'image', '📎 Image received'));
+    await a.onMessage(event('q2', 'image', '📎 Image received'));
+    await a.onMessage(event('q3', 'text', 'rc: MH12AB1234'));
+    await a.onMessage(event('q4', 'text', 'done'));
+    a.stop();
+    expect(acks).toHaveLength(1);
+    expect(acks[0]).toContain('*Received.*');
+    await a.processBatch(sender, true);
+    await a.onMessage(event('q5', 'text', 'price: 450000')); // answer for the held car: new "received"
+    a.stop();
+    expect(acks).toHaveLength(2);
+  });
+
+  it('no RC sent: the number plate read from the photos is looked up; two different plates are not', async () => {
+    expect(parseImageReading({ kind: 'car_photo', plate: 'mh 12 ab 1234', details: {} }).plate).toBe('MH12AB1234');
+    expect(parseImageReading({ kind: 'car_photo', plate: 'MH12A?1234', details: {} }).plate).toBeUndefined();
+    expect(parseImageReading({ kind: 'details_card', plate: 'MH12AB1234', details: {} }).plate).toBeUndefined();
+
+    const lookup = vi.fn(async (_s: unknown, rc: string) => parseRcResponse(rc, RC_SAMPLE));
+    const one = { details: {}, carPhotoIndexes: [0, 1], plates: ['MH12AB1234', 'MH12AB1234'] };
+    const a = new CarAutomation(cfg(), store, deps(one as any, { lookupRc: lookup as unknown as Deps['lookupRc'] }));
+    await a.onMessage(event('pl1', 'image', '📎 Image received'));
+    await a.onMessage(event('pl2', 'image', '📎 Image received'));
+    await a.onMessage(event('pl3', 'text', 'price: 450000\nkm: 40000\ninterior: Black'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(lookup).toHaveBeenCalledWith(expect.anything(), 'MH12AB1234', expect.anything());
+    expect(created[0]).toMatchObject({ trimId: 394, details: { registration: 'MH12AB1234', vin: 'MA3TESTVIN0000001' } });
+
+    const lookup2 = vi.fn();
+    const two = { details: {}, carPhotoIndexes: [0, 1], plates: ['MH12AB1234', 'MH31CD5678'] };
+    const b = new CarAutomation(cfg(), new MemoryStore(), deps(two as any, { lookupRc: lookup2 as unknown as Deps['lookupRc'] }));
+    await (b as any).store.set(keys.session, 'ASP.NET_SessionId=good');
+    await b.onMessage(event('pl4', 'image', '📎 Image received'));
+    await b.onMessage(event('pl5', 'image', '📎 Image received'));
+    b.stop();
+    await b.processBatch(sender);
+    expect(lookup2).not.toHaveBeenCalled();
+  });
+
+  it('a photo with another make badge is left off the listing', async () => {
+    const vision = {
+      details: { make: 'Maruti Suzuki', model: 'Ciaz ZXI' }, carPhotoIndexes: [0, 1],
+      parts: [
+        { source: 'photo', index: 0, details: { make: 'Kia' } },
+        { source: 'photo', index: 1, details: {} },
+        { source: 'text', details: { make: 'Maruti Suzuki', model: 'Ciaz ZXI' } },
+      ],
+    };
+    const a = new CarAutomation(cfg(), store, deps(vision as any));
+    await a.onMessage(event('k1', 'image', '📎 Image received'));
+    await a.onMessage(event('k2', 'image', '📎 Image received'));
+    await a.onMessage(event('k3', 'text', 'Maruti Ciaz for sale\nmodel: Maruti Suzuki Ciaz ZXI\nyear: 2014\nkm: 66000\nprice: 450000\ncolor: Black\ninterior: Beige\nvin: MA3ERLF1S00555555'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created).toHaveLength(1);
+    expect(uploads).toHaveLength(1); // only the second photo
+    expect(replies[0]).toContain('*1 photo not used:* it looks like a Kia');
+  });
+
+  it('shows the Dealersip choices when the model is not in the list', async () => {
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
+    await a.onMessage(event('c1', 'text', 'model: Maruti Suzuki Ciaz Alpha\nyear: 2019\nkm: 30000\nprice: 750000\ncolor: Grey\ninterior: Beige\nvin: MA3ERLF1S00666666'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created).toHaveLength(0);
+    expect(replies[0]).toContain('Dealersip has:');
+    expect(replies[0]).toContain('- Maruti Suzuki Ciaz ZXI BSIV');
+  });
+
+  it('never posts the same VIN twice', async () => {
+    await store.sadd(keys.vins, 'MA3ERLF1S00123456');
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
+    await a.onMessage(event('t1', 'text', 'make: Maruti Suzuki\nmodel: Ciaz ZXI\nyear: 2014\nkm: 66000\nprice: 450000\ncolor: Black\ninterior: Beige\nvin: MA3ERLF1S00123456'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created).toHaveLength(0);
+    expect(replies[0]).toContain('*Already listed*');
+  });
+
+  it('cancel drops the car', async () => {
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
+    await a.onMessage(event('p1', 'image', '📎 Image received'));
+    expect(await a.onMessage(event('t1', 'text', 'cancel'))).toBe('cancelled');
+    expect(await store.lrange(keys.batch(BOT, DEALER))).toEqual([]);
+    a.stop();
+  });
+
+  it('a lost Dealersip login keeps the batch and posts it after a new login', async () => {
+    await store.del(keys.session);
+    const alert = vi.fn(async () => {});
+    const a = new CarAutomation(cfg({ alertTo: '919999999999' }), store, deps({ details: {}, carPhotoIndexes: [] }, { alert }));
+    await a.onMessage(event('t1', 'text', 'make: Maruti Suzuki\nmodel: Ciaz ZXI\nyear: 2014\nkm: 66000\nprice: 450000\ncolor: Black\ninterior: Beige\nvin: MA3ERLF1S00123457'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(created).toHaveLength(0);
+    expect(await store.smembers(keys.waiting)).toEqual([`${BOT}|${DEALER}|lead1`]);
+    expect(alert).toHaveBeenCalled();
+
+    expect((await a.setSession('bad')).ok).toBe(false);
+    const ok = await a.setSession('good');
+    expect(ok).toMatchObject({ ok: true, requeued: 1 });
+    a.stop();
+    await a.processBatch(sender);
+    expect(created).toHaveLength(1);
+  });
+});
+
+// ── Dealersip keep-alive ────────────────────────────────────────────────────────────────
+
+describe('keepAlive', () => {
+  // Fake Dealersip: the short session "old" has ended; the "keep me signed in" cookie (KEEP)
+  // logs back in when a page is opened and a new session cookie is issued.
+  function fakeDealersip(): typeof fetch {
+    return (async (url: string, init: RequestInit) => {
+      const cookie = new Headers(init.headers).get('Cookie') ?? '';
+      const loggedIn = cookie.includes('ASP.NET_SessionId=new');
+      if (String(url).includes('/home/ka')) {
+        return loggedIn ? new Response('ok', { status: 200 }) : new Response('', { status: 302, headers: { location: '/Login' } });
+      }
+      if (cookie.includes('KEEP=1')) {
+        const res = new Response('dashboard', { status: 200 });
+        (res.headers as any).getSetCookie = () => ['ASP.NET_SessionId=new; path=/; HttpOnly'];
+        return res;
+      }
+      return new Response('', { status: 302, headers: { location: '/Login' } });
+    }) as unknown as typeof fetch;
+  }
+
+  it('logs back in with the "keep me signed in" cookie and returns the new session cookie', async () => {
+    const r = await keepAlive('https://dealersip.test', 'ASP.NET_SessionId=old; KEEP=1', fakeDealersip());
+    expect(r.ok).toBe(true);
+    expect(r.cookie).toContain('ASP.NET_SessionId=new');
+    expect(r.cookie).toContain('KEEP=1');
+  });
+
+  it('reports logged out without the long cookie', async () => {
+    const r = await keepAlive('https://dealersip.test', 'ASP.NET_SessionId=old', fakeDealersip());
+    expect(r).toEqual({ ok: false, cookie: 'ASP.NET_SessionId=old' });
+  });
+
+  it('the service stores the refreshed cookie', async () => {
+    const store = new MemoryStore();
+    await store.set(keys.session, 'ASP.NET_SessionId=old; KEEP=1');
+    const a = new CarAutomation(cfg(), store, {
+      keepAlive: async () => ({ ok: true, cookie: 'ASP.NET_SessionId=new; KEEP=1' }),
+      alert: async () => {},
+    } as unknown as Deps);
+    expect(await a.keepAliveTick()).toBe(true);
+    expect(await store.get(keys.session)).toBe('ASP.NET_SessionId=new; KEEP=1');
+  });
+});
+
+// ── One-tap login link ──────────────────────────────────────────────────────────────────
+
+describe('remote login', () => {
+  function fakeRes() {
+    const r: any = { status: 0, body: '', headers: {} };
+    r.writeHead = (s: number, h: any) => { r.status = s; r.headers = h ?? {}; return r; };
+    r.end = (b?: any) => { r.body = b === undefined ? '' : String(b); };
+    return r;
+  }
+  const req = (method = 'GET') => ({ method }) as any;
+
+  it('link -> phone page -> taps and typing reach the browser -> login saved -> link dead', async () => {
+    const events: string[] = [];
+    let loggedIn = false;
+    const saved: string[] = [];
+    const rl = new RemoteLogin({
+      baseUrl: 'https://dealersip.test',
+      publicUrl: 'https://automation.test/',
+      saveSession: async (c) => { saved.push(c); return true; },
+      openBrowser: async () => ({
+        screenshot: async () => Buffer.from('jpeg'),
+        tap: async (x: number, y: number) => { events.push(`tap ${x},${y}`); },
+        type: async (t: string) => { events.push(`type ${t.length} chars`); },
+        press: async (k: string) => { events.push(`key ${k}`); if (k === 'Enter') loggedIn = true; },
+        loggedInCookies: async () => (loggedIn ? 'ASP.NET_SessionId=fresh' : null),
+        close: async () => { events.push('closed'); },
+      }),
+    });
+    const link = rl.createLink();
+    expect(link).toMatch(/^https:\/\/automation\.test\/login\/[A-Za-z0-9_-]{20,}$/);
+    const path = new URL(link).pathname;
+
+    const page = fakeRes();
+    expect(await rl.handle(req(), page, path, async () => '')).toBe(true);
+    expect(page.status).toBe(200);
+    expect(page.body).toContain('Dealersip login');
+
+    const shot = fakeRes();
+    await rl.handle(req(), shot, `${path}/screen.jpg`, async () => '');
+    expect(shot.headers['Content-Type']).toBe('image/jpeg');
+
+    await rl.handle(req('POST'), fakeRes(), `${path}/tap`, async () => '{"x":100,"y":200}');
+    await rl.handle(req('POST'), fakeRes(), `${path}/key`, async () => '{"text":"secret-password"}');
+    await rl.handle(req('POST'), fakeRes(), `${path}/key`, async () => '{"key":"Enter"}');
+    expect(events).toEqual(['tap 100,200', 'type 15 chars', 'key Enter']);
+
+    await (rl as any).check(); // the once-a-second check
+    expect(saved).toEqual(['ASP.NET_SessionId=fresh']);
+    expect(events).toContain('closed');
+
+    const status = fakeRes();
+    await rl.handle(req(), status, `${path}/status`, async () => '');
+    expect(JSON.parse(status.body).state).toBe('done');
+    const again = fakeRes();
+    await rl.handle(req(), again, path, async () => '');
+    expect(again.status).toBe(410); // used once
+  });
+
+  it('a wrong or expired token gets nothing', async () => {
+    let now = 0;
+    const rl = new RemoteLogin({ baseUrl: 'x', publicUrl: 'https://a.test', saveSession: async () => true, now: () => now, openBrowser: async () => { throw new Error('must not open'); } });
+    const path = new URL(rl.createLink()).pathname;
+    const wrong = fakeRes();
+    await rl.handle(req(), wrong, '/login/AAAAAAAAAAAAAAAAAAAAAAAA', async () => '');
+    expect(wrong.status).toBe(410);
+    now = 25 * 3600_000;
+    const late = fakeRes();
+    await rl.handle(req(), late, path, async () => '');
+    expect(late.status).toBe(410);
+  });
+
+  it('the login-expired alert carries the link', async () => {
+    const store = new MemoryStore();
+    await store.set(keys.session, 'ASP.NET_SessionId=old');
+    const alerts: string[] = [];
+    const a = new CarAutomation(cfg({ alertTo: '919999999999' }), store, {
+      keepAlive: async () => false,
+      alert: async (t: string) => { alerts.push(t); },
+      loginLink: () => 'https://automation.test/login/abc',
+    } as unknown as Deps);
+    await a.keepAliveTick();
+    expect(alerts[0]).toContain('*Dealersip login needed*');
+    expect(alerts[0]).toContain('https://automation.test/login/abc');
+  });
+});
+
+// ── RC lookup ───────────────────────────────────────────────────────────────────────────
+
+const RC_SAMPLE = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'docs', 'dealersip-rc-sample.json'), 'utf8'));
+
+describe('rc', () => {
+  it('normalizes RC numbers and finds them in text', () => {
+    expect(normalizeRc('mh 12 ab 1234')).toBe('MH12AB1234');
+    expect(normalizeRc('MH-12-AB-1234')).toBe('MH12AB1234');
+    expect(normalizeRc('22 BH 1234 AA')).toBe('22BH1234AA');
+    expect(normalizeRc('Call 9000000000')).toBeNull();
+    expect(normalizeRc('XX12AB1234')).toBeNull();
+    expect(findRcInText([`TATA HARRIER
+2023 MODEL
+RC MH31FA1234`])).toBe('MH31FA1234');
+  });
+
+  it('keeps car fields from a Dealersip RC response and drops personal data', () => {
+    const info = parseRcResponse('MH12AB1234', RC_SAMPLE);
+    expect(info).toMatchObject({ found: true, vin: 'MA3TESTVIN0000001', fuel: 'Petrol', year: 2019, trimId: 394, trimName: 'Maruti Suzuki Baleno DELTA', color: 'Pearl Arctic White' });
+    expect(JSON.stringify(info)).not.toMatch(/owner_name|address|mobile|father/i);
+    expect(rcDetails(info)).toMatchObject({ make: 'Maruti Suzuki', model: 'Baleno DELTA', vin: 'MA3TESTVIN0000001', registration: 'MH12AB1234' });
+    expect(makeFromTrim('Maruti Suzuki Baleno DELTA', 'MARUTI SUZUKI INDIA LTD')).toBe('Maruti Suzuki');
+    expect(parseRcResponse('MH12AB1234', { status: 'error', message: 'Invalid RC' })).toMatchObject({ found: false, error: 'Invalid RC' });
+    // masked chassis numbers are not used as a VIN
+    const masked = JSON.parse(JSON.stringify(RC_SAMPLE)); masked.message.vehicle_chasi_number = 'MA3TESTVIN00*****';
+    expect(parseRcResponse('MH12AB1234', masked).vin).toBeUndefined();
+  });
+});
+
+// ── HTTP server ─────────────────────────────────────────────────────────────────────────
+
+describe('server', () => {
+  it('rejects unsigned webhooks, accepts signed ones, protects /admin', async () => {
+    const store = new MemoryStore();
+    const replies: string[] = [];
+    const c = cfg();
+    const a = new CarAutomation(c, store, {
+      download: async () => ({ bytes: new Uint8Array(), mimeType: 'image/jpeg' }),
+      read: vi.fn() as unknown as Deps['read'],
+      openDealersip: () => ({}) as any,
+      loadForm: async () => FORM_HTML,
+      create: vi.fn() as unknown as Deps['create'],
+      lookupRc: vi.fn() as unknown as Deps['lookupRc'],
+      upload: vi.fn() as unknown as Deps['upload'],
+      keepAlive: async (cookie) => cookie === 'ASP.NET_SessionId=good',
+      reply: async (_s, t) => { replies.push(t); },
+      alert: async () => {},
+      now: () => Date.now(),
+    });
+    const server = createServer(a, c).listen(0);
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const body = JSON.stringify(event('m1', 'image', '📎 Image received'));
+      const unsigned = await fetch(`${base}/webhooks/wapkit`, { method: 'POST', body });
+      expect(unsigned.status).toBe(401);
+      const sig = crypto.createHmac('sha256', SECRET).update(body).digest('hex');
+      const signed = await fetch(`${base}/webhooks/wapkit`, { method: 'POST', body, headers: { 'X-Wapkit-Signature': sig } });
+      expect(await signed.json()).toEqual({ status: 'queued' });
+
+      expect((await fetch(`${base}/admin/dealersip-session`, { method: 'POST', body: '{"cookie":"good"}' })).status).toBe(401);
+      const set = await fetch(`${base}/admin/dealersip-session`, { method: 'POST', body: '{"cookie":"good"}', headers: { Authorization: 'Bearer admintoken' } });
+      expect(set.status).toBe(200);
+      expect(await (await fetch(`${base}/health`)).json()).toMatchObject({ ok: true, dealersipSessionStored: true });
+    } finally {
+      a.stop();
+      server.close();
+    }
+  });
+});
