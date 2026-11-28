@@ -76,8 +76,12 @@ async function main() {
       let body = '';
       req.on('data', (c) => { body += c; });
       req.on('end', () => {
-        const msg = JSON.parse(body) as { leadId?: string; to?: string; text: string };
-        console.log(`\n📱 WhatsApp to dealer ${DEALER} (via fake Wapkit /messages/send):\n${msg.text}\n`);
+        const msg = JSON.parse(body) as { leadId?: string; to?: string; type?: string; text: string; options?: Array<{ id: string; title: string }> };
+        // type "interactive" (WAPKIT_INTERACTIVE=1): buttons / list, each shown with what a tap sends back.
+        const buttons = msg.type === 'interactive' && msg.options
+          ? '\n' + msg.options.map((o) => `[ ${o.title} ]   tap = "[Button Clicked: ${o.id} | ${o.title}]"`).join('\n')
+          : '';
+        console.log(`\n📱 WhatsApp to dealer ${DEALER} (via fake Wapkit /messages/send${msg.type === 'interactive' ? ', BUTTONS' : ''}):\n${msg.text}${buttons}\n`);
         replies.push(msg.text);
         waiter?.(msg.text);
         res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"success":true}');
@@ -92,7 +96,7 @@ async function main() {
   const base = loadConfig();
   const cfg: Config = {
     ...base,
-    wapkit: { baseUrl: wapkitUrl, apiKey: API_KEY, webhookSecret: SECRET, botPhoneIds: [BOT], interactive: false },
+    wapkit: { baseUrl: wapkitUrl, apiKey: API_KEY, webhookSecret: SECRET, botPhoneIds: [BOT], interactive: base.wapkit.interactive },
     allowedSenders: [DEALER],
     batchIdleMs: 3_000,
     stateFile: 'state/e2e-state.json',

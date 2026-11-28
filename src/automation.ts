@@ -38,6 +38,7 @@ import { choosePlate, findRcInText, lookupRc, normalizeRc, rcDetails, type RcInf
 const TEXT_TYPES = new Set(['text', 'interactive', 'button']);
 
 const LOCK_MS = 5 * 60_000;
+const DONE_GRACE_MS = 4_000;
 const BATCH_TTL_MS = 2 * 24 * 3600_000;
 const PENDING_TTL_MS = 2 * 24 * 3600_000;
 
@@ -194,7 +195,8 @@ export class CarAutomation {
       if (await this.store.set(ackKey, '1', { nx: true, ttlMs: 10 * 60_000 })) {
         await this.deps.reply(sender, replies.checking()).catch((e) => log.warn('reply_failed', { error: e }));
       }
-      this.schedule(sender, 0, true);
+      // A few seconds of grace: photos sent just before "done" can arrive after it (uploads are slower).
+      this.schedule(sender, DONE_GRACE_MS, true);
       return 'done';
     }
     const snapshot: StoredMessage = { id: message.id, type: message.type, content: message.content ?? '' };

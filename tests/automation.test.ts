@@ -797,6 +797,15 @@ describe('conversation answers', () => {
     expect(interpretAnswer(null, '54000').consumed).toBe(false); // nothing was asked
     expect(interpretAnswer({ field: 'confirm', choices: [] }, 'what is the price on the site?').consumed).toBe(false);
   });
+
+  it('found in the button test: "54k" is no model, old taps mean nothing, Cancel always works', () => {
+    expect(interpretAnswer(ask('model'), '54k').consumed).toBe(false);
+    expect(interpretAnswer(ask('model'), '7.5 lakh').consumed).toBe(false);
+    expect(interpretAnswer(ask('model'), 'Fortuner 4x4')).toMatchObject({ consumed: true, details: { model: 'Fortuner 4x4' } });
+    const stale = interpretAnswer(ask('model'), '[Button Clicked: car_post | Post now]');
+    expect(stale).toEqual({ consumed: true });
+    expect(interpretAnswer(ask('kilometers'), '[Button Clicked: car_cancel | Cancel]')).toMatchObject({ action: 'cancel' });
+  });
 });
 
 describe('conversation flow', () => {

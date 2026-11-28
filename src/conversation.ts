@@ -88,6 +88,10 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
   // they are never taken as the answer to a different question.
   if (/^\s*[a-z][a-z _]{0,20}\s*[:=]/i.test(raw) && !tappedChoice(raw)) return NOT_AN_ANSWER;
   const choice = choiceFor(ask, raw);
+  // A tap from an earlier message: Cancel always works; any other old tap is used up without
+  // meaning anything (never read as a model name or a colour), and the open question is asked again.
+  const tapped = tappedChoice(raw);
+  if (tapped && !choice) return tapped === 'car_cancel' ? { consumed: true, action: 'cancel' } : { consumed: true };
 
   if (ask.field === 'confirm') {
     if (choice?.id === 'car_post' || YES.test(raw)) return { consumed: true, action: 'post' };
@@ -111,7 +115,10 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
         if (id > 0) return { consumed: true, trim: { id, name: choice.description ?? choice.title } };
       }
       // A short model name ("Fortuner 4x4") answers the question; a long message is read normally.
-      if (raw.length <= 60 && !/\n/.test(raw) && /[a-z]/i.test(raw) && !normalizeRc(raw)) return { consumed: true, details: { model: raw } };
+      // It must contain a real word ("Fortuner"), not just "54k" or "7.5 lakh".
+      const words = raw.toLowerCase().match(/[a-z]{3,}/g) ?? [];
+      const realWord = words.some((w) => !/^(km|kms|lakh|lakhs|lac|lacs|crore|thousand|only|rs|inr)$/.test(w));
+      if (raw.length <= 60 && !/\n/.test(raw) && realWord && !normalizeRc(raw)) return { consumed: true, details: { model: raw } };
       return NOT_AN_ANSWER;
     }
     case 'price':
