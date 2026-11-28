@@ -33,6 +33,8 @@ export interface Config {
   confirmBeforePost: boolean;
   /** A batch is processed after this long without a new message from the sender. */
   batchIdleMs: number;
+  /** Wait before re-checking a failed keep-alive (tests set 0). */
+  keepAliveRetryMs?: number;
   dealersip: {
     baseUrl: string;
     seller: Seller;

@@ -299,7 +299,12 @@ export class CarAutomation {
   /** Called every few minutes: keeps the login alive; alerts once when it is lost. */
   async keepAliveTick(): Promise<boolean> {
     const stored = await this.getSession();
-    const check = await this.deps.keepAlive(stored);
+    let check = await this.deps.keepAlive(stored);
+    // One failed ping is often a network blip or Render waking up: check again before alerting.
+    if (!(typeof check === 'boolean' ? check : check.ok) && stored && this.sessionAlive) {
+      await new Promise((r) => setTimeout(r, this.cfg.keepAliveRetryMs ?? 20_000));
+      check = await this.deps.keepAlive(stored);
+    }
     const alive = typeof check === 'boolean' ? check : check.ok;
     // Dealersip issued a new session cookie (e.g. logged back in with "keep me signed in"): keep it.
     if (alive && typeof check === 'object' && check.cookie && check.cookie !== stored) {

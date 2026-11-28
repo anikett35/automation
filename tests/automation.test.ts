@@ -28,7 +28,7 @@ function cfg(overrides: Partial<Config> = {}): Config {
     WAPKIT_API_KEY: 'key', ADMIN_TOKEN: 'admintoken', BATCH_IDLE_SECONDS: '180', DEALERSIP_SITE_URL: 'https://capitalcars.in',
     CONFIRM_BEFORE_POST: '0', // the conversation tests switch it on
   });
-  return { ...base, ...overrides };
+  return { ...base, keepAliveRetryMs: 0, ...overrides };
 }
 
 const TRIMS: TrimOption[] = [
