@@ -144,7 +144,7 @@ export function received(waitSeconds: number): string {
 export function loginNeeded(link: string | null): string {
   return link
     ? `*Dealersip login needed*\n\nCars sent now are waiting and will be posted after login.\n\nTap the link and log in (about 1 minute):\n${link}`
-    : '*Dealersip login needed*\n\nCars sent now are waiting and will be posted after login.\nRun on the PC: npm run session:capture';
+    : '*Dealersip login needed*\n\nCars sent now are waiting and will be posted after login.\nPlease ask your admin to log in to Dealersip again.';
 }
 
 export function plateRead(rc: string): string {
