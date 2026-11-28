@@ -71,6 +71,11 @@ export function priceLooksWrong(price: number | undefined): boolean {
 
 /** Dealersip trims for the model the dealer named, to show as choices when it matched none. */
 export function modelChoices(options: TrimOption[], d: CarDetails, limit = 8): string[] {
+  return modelChoiceOptions(options, d, limit).map((o) => o.name);
+}
+
+/** Same, with the Dealersip trim ids (for a pick list). */
+export function modelChoiceOptions(options: TrimOption[], d: CarDetails, limit = 8): TrimOption[] {
   const id = identify(d);
   const words = tokens(d.model ?? '').filter((t) => !MAKE_ALIASES[t] && !IGNORE.has(t) && !DESCRIPTIVE.test(t));
   const first = words[0];
@@ -79,5 +84,5 @@ export function modelChoices(options: TrimOption[], d: CarDetails, limit = 8): s
     const t = tokens(o.name);
     return t.includes(first) && (!id?.make || t.some((w) => MAKE_ALIASES[w] === id.make));
   });
-  return hits.slice(0, limit).map((o) => o.name);
+  return hits.slice(0, limit);
 }

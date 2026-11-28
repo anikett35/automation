@@ -14,6 +14,7 @@ import { choosePlate, findRcInText, makeFromTrim, normalizeRc, parseRcResponse, 
 import { parseImageReading, readCarMessages, type VisionProvider } from '../src/dealersip/vision';
 import { buildPurchaseFields, DealersipError, DealersipSessionExpiredError, extractToken, listingUrl, keepAlive, normalizeSessionCookie } from '../src/dealersip/client';
 import { CarAutomation, type Deps, type Sender } from '../src/automation';
+import { interpretAnswer, numberedOptions, questionFor, tappedChoice } from '../src/conversation';
 import { createServer } from '../src/server';
 import { RemoteLogin } from '../src/remote-login';
 
@@ -25,6 +26,7 @@ function cfg(overrides: Partial<Config> = {}): Config {
   const base = loadConfig({
     WAPKIT_BOT_PHONE_IDS: BOT, ALLOWED_SENDERS: DEALER, WAPKIT_WEBHOOK_SECRET: SECRET,
     WAPKIT_API_KEY: 'key', ADMIN_TOKEN: 'admintoken', BATCH_IDLE_SECONDS: '180', DEALERSIP_SITE_URL: 'https://capitalcars.in',
+    CONFIRM_BEFORE_POST: '0', // the conversation tests switch it on
   });
   return { ...base, ...overrides };
 }
@@ -228,6 +230,7 @@ describe('automation', () => {
   let store: MemoryStore;
   let replies: string[];
   let acks: string[]; // the instant "Received" / "Checking" replies
+  let asked: string[][]; // option ids of each question
   let created: Array<Record<string, any>>;
   let uploads: string[];
   const sender: Sender = { botPhoneId: BOT, from: DEALER, leadId: 'lead1' };
@@ -243,6 +246,8 @@ describe('automation', () => {
       lookupRc: vi.fn(async (_s, rc) => ({ rc, found: false, error: 'RC not found' })) as unknown as Deps['lookupRc'],
       keepAlive: async (cookie) => cookie === 'ASP.NET_SessionId=good',
       reply: async (_s, text) => { (/^\*(Received|Checking your car now)\.\*/.test(text) ? acks : replies).push(text); },
+      // A question with options: recorded as the numbered text the dealer would see without buttons.
+      ask: async (_s, text, choices) => { replies.push(choices.length ? `${text}\n\n${numberedOptions(choices)}` : text); asked.push(choices.map((c) => c.id)); },
       alert: async () => {},
       now: () => Date.parse('2026-11-23T08:00:00Z'),
       ...overrides,
@@ -252,7 +257,7 @@ describe('automation', () => {
   beforeEach(async () => {
     store = new MemoryStore();
     await store.set(keys.session, 'ASP.NET_SessionId=good');
-    replies = []; acks = []; created = []; uploads = [];
+    replies = []; acks = []; asked = []; created = []; uploads = [];
   });
 
   it('queues allowed dealer messages and ignores everyone else', async () => {
@@ -271,7 +276,7 @@ describe('automation', () => {
     a.stop();
     await a.processBatch(sender);
     expect(created).toHaveLength(0);
-    expect(replies[0]).toMatch(/km:[\s\S]*price:[\s\S]*interior:[\s\S]*vin:/);
+    expect(replies[0]).toContain('*What is the price?*'); // one question at a time, first missing: price
     expect(JSON.parse((await store.get(keys.pending(BOT, DEALER)))!).photoMessageIds).toEqual(['p1', 'p2']);
 
     const b = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
@@ -341,7 +346,7 @@ describe('automation', () => {
     expect(replies).toHaveLength(0);
     await a.processBatch(sender, true); // dealer sent "done" -> asked again
     expect(replies).toHaveLength(1);
-    expect(replies[0]).toContain('Not listed yet');
+    expect(replies[0]).toContain('*2023 Tata Harrier*'); // the held car's next question
   });
 
   it('fills a car from its RC number: only rc, price, km and photos needed; lookup cached', async () => {
@@ -489,9 +494,9 @@ km: 66000`));
     expect(acks).toHaveLength(1);
     expect(acks[0]).toContain('*Received.*');
     await a.processBatch(sender, true);
-    await a.onMessage(event('q5', 'text', 'price: 450000')); // answer for the held car: new "received"
+    await a.onMessage(event('q5', 'text', 'price: 450000')); // mid-conversation: the next question answers, no "Received"
     a.stop();
-    expect(acks).toHaveLength(2);
+    expect(acks).toHaveLength(1);
   });
 
   it('no RC sent: the number plate read from the photos is looked up; two different plates are not', async () => {
@@ -547,8 +552,9 @@ km: 66000`));
     a.stop();
     await a.processBatch(sender);
     expect(created).toHaveLength(0);
-    expect(replies[0]).toContain('Dealersip has:');
-    expect(replies[0]).toContain('- Maruti Suzuki Ciaz ZXI BSIV');
+    expect(replies[0]).toContain('*Which exact model is it?*');
+    expect(replies[0]).toContain('Maruti Suzuki Ciaz ZXI BSIV');
+    expect(asked[0]).toContain('car_trim_854');
   });
 
   it('never posts the same VIN twice', async () => {
@@ -759,6 +765,144 @@ RC MH31FA1234`])).toBe('MH31FA1234');
   });
 });
 
+// ── Conversation: one question at a time, options to tap ────────────────────────────────
+
+describe('conversation answers', () => {
+  const ask = (field: any) => questionFor(field).ask;
+
+  it('reads taps, numbers and plain answers for the open question', () => {
+    expect(tappedChoice('[Button Clicked: car_post | Post now]')).toBe('car_post');
+    expect(interpretAnswer(ask('kilometers'), '54000')).toMatchObject({ consumed: true, details: { kilometers: 54000 } });
+    expect(interpretAnswer(ask('kilometers'), '54k km')).toMatchObject({ consumed: true, details: { kilometers: 54000 } });
+    expect(interpretAnswer(ask('price'), '7.85 lakh')).toMatchObject({ consumed: true, details: { price: 785000 } });
+    expect(interpretAnswer(ask('price'), 'Rs 3,50,000/-')).toMatchObject({ consumed: true, details: { price: 350000 } });
+    expect(interpretAnswer(ask('year'), '2019')).toMatchObject({ consumed: true, details: { year: 2019 } });
+    expect(interpretAnswer(ask('interiorColor'), '2')).toMatchObject({ consumed: true, details: { interiorColor: 'Beige' } });
+    expect(interpretAnswer(ask('interiorColor'), '[Button Clicked: car_interior_black | Black]')).toMatchObject({ details: { interiorColor: 'Black' } });
+    expect(interpretAnswer(ask('exteriorColor'), 'pearl white')).toMatchObject({ details: { exteriorColor: 'Pearl White' } });
+    expect(interpretAnswer(ask('vin'), 'MA3EWB22SGJ236452')).toMatchObject({ details: { vin: 'MA3EWB22SGJ236452' } });
+    expect(interpretAnswer(ask('vin'), 'mh 08 an 5571')).toMatchObject({ details: { registration: 'MH08AN5571' } });
+    const confirm = { field: 'confirm' as const, choices: [{ id: 'car_post', title: 'Post now' }, { id: 'car_change', title: 'Change' }, { id: 'car_cancel', title: 'Cancel' }] };
+    expect(interpretAnswer(confirm, 'haan')).toMatchObject({ action: 'post' });
+    expect(interpretAnswer(confirm, '1')).toMatchObject({ action: 'post' });
+    expect(interpretAnswer(confirm, 'change')).toMatchObject({ action: 'change' });
+    expect(interpretAnswer(confirm, '[Button Clicked: car_cancel | Cancel]')).toMatchObject({ action: 'cancel' });
+  });
+
+  it('does not take other messages as answers', () => {
+    expect(interpretAnswer(ask('kilometers'), 'price: 450000').consumed).toBe(false); // names its own field
+    expect(interpretAnswer(ask('kilometers'), 'the car is very clean, single owner').consumed).toBe(false);
+    expect(interpretAnswer(ask('price'), 'call me').consumed).toBe(false);
+    expect(interpretAnswer(ask('model'), 'TATA HARRIER\nDARK EDITION\n2023 MODEL').consumed).toBe(false); // a full description
+    expect(interpretAnswer(null, '54000').consumed).toBe(false); // nothing was asked
+    expect(interpretAnswer({ field: 'confirm', choices: [] }, 'what is the price on the site?').consumed).toBe(false);
+  });
+});
+
+describe('conversation flow', () => {
+  let store: MemoryStore;
+  let sent: Array<{ text: string; choices: string[] }>;
+  let created: Array<Record<string, any>>;
+  let reads: number;
+  const sender: Sender = { botPhoneId: BOT, from: DEALER, leadId: 'lead1' };
+  const vision = { details: { make: 'Maruti Suzuki', model: 'Ciaz ZXI', year: 2014, exteriorColor: 'Black' }, carPhotoIndexes: [0], detailCardIndexes: [] };
+
+  function make(): CarAutomation {
+    return new CarAutomation(cfg({ confirmBeforePost: true }), store, {
+      download: async () => ({ bytes: new Uint8Array([1]), mimeType: 'image/jpeg' }),
+      read: (async () => { reads++; return vision; }) as unknown as Deps['read'],
+      openDealersip: () => ({}) as any,
+      loadForm: async () => FORM_HTML,
+      create: (async (_s: unknown, _c: unknown, input: any) => { created.push(input); return 601; }) as unknown as Deps['create'],
+      upload: (async () => {}) as unknown as Deps['upload'],
+      lookupRc: (async (_s: unknown, rc: string) => ({ rc, found: false, error: 'RC not found' })) as unknown as Deps['lookupRc'],
+      keepAlive: async () => true,
+      reply: async (_s, text) => { sent.push({ text, choices: [] }); },
+      ask: async (_s, text, choices) => { sent.push({ text, choices: choices.map((c) => c.id) }); },
+      alert: async () => {},
+      now: () => Date.parse('2026-11-28T08:00:00Z'),
+    });
+  }
+  const last = () => sent[sent.length - 1];
+  async function say(a: CarAutomation, id: string, text: string, type = 'text') {
+    await a.onMessage(event(id, type, text));
+    a.stop();
+    await a.processBatch(sender);
+  }
+
+  beforeEach(async () => {
+    store = new MemoryStore();
+    await store.set(keys.session, 'ASP.NET_SessionId=good');
+    sent = []; created = []; reads = 0;
+  });
+
+  it('photo + text -> price? -> km? -> interior (tap) -> summary -> "1" posts; answers need no AI', async () => {
+    const a = make();
+    await a.onMessage(event('f1', 'image', '📎 Image received'));
+    await say(a, 'f2', 'Ciaz 2014 black\nvin: MA3ERLF1S00424242');
+    expect(last().text).toContain('*What is the price?*');
+    expect(reads).toBe(1);
+
+    await say(a, 'f3', '4.5 lakh');
+    expect(last().text).toContain('*How many kilometres has it run?*');
+    await say(a, 'f4', '66000');
+    expect(last().text).toContain('*Interior colour?*');
+    expect(last().choices).toEqual(['car_interior_black', 'car_interior_beige', 'car_interior_grey', 'car_other']);
+    await say(a, 'f5', '[Button Clicked: car_interior_beige | Beige]', 'interactive');
+
+    expect(last().text).toContain('*Ready to post*');
+    expect(last().text).toContain('*Price:* Rs 4,50,000');
+    expect(last().text).toContain('*Kilometres:* 66,000 km');
+    expect(last().text).toContain('*Interior:* Beige');
+    expect(last().choices).toEqual(['car_post', 'car_change', 'car_cancel']);
+    expect(created).toHaveLength(0); // nothing posted before the dealer says so
+
+    await say(a, 'f6', '1');
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ trimId: 854, details: { price: 450000, kilometers: 66000, interiorColor: 'Beige', vin: 'MA3ERLF1S00424242' } });
+    expect(last().text).toContain('*Car listed on the website*');
+    expect(reads).toBe(1); // only the first message needed the AI
+  });
+
+  it('Change -> Price -> new price -> summary again -> "haan" posts the corrected price', async () => {
+    const a = make();
+    await a.onMessage(event('c1', 'image', '📎 Image received'));
+    await say(a, 'c2', 'Ciaz 2014 black\nkm: 66000\nprice: 4.5 lakh\ninterior: beige\nvin: MA3ERLF1S00434343');
+    expect(last().text).toContain('*Ready to post*');
+    await say(a, 'c3', '[Button Clicked: car_change | Change]', 'interactive');
+    expect(last().text).toContain('*What do you want to change?*');
+    await say(a, 'c4', '1'); // Price
+    expect(last().text).toContain('*What is the price?*');
+    await say(a, 'c5', '4.75 lakh');
+    expect(last().text).toContain('*Price:* Rs 4,75,000');
+    await say(a, 'c6', 'haan');
+    expect(created[0].details.price).toBe(475000);
+  });
+
+  it('a free message during a question is read normally; "Other" asks again without options; Cancel drops', async () => {
+    const a = make();
+    await a.onMessage(event('o1', 'image', '📎 Image received'));
+    await say(a, 'o2', 'Ciaz 2014\nvin: MA3ERLF1S00444444\nprice: 4.5 lakh\nkm: 66000');
+    expect(last().text).toContain('*Interior colour?*');
+    await say(a, 'o3', '[Button Clicked: car_other | Other]', 'interactive');
+    expect(last().text).toContain('*Type the interior colour*');
+    expect(last().choices).toEqual([]);
+
+    // Not an answer to "interior colour": a whole new description -> AI reading again.
+    const readsBefore = reads;
+    await say(a, 'o4', 'Sorry, details: Maruti Ciaz ZXI 2014 black, first owner, insurance till 2027');
+    expect(reads).toBe(readsBefore + 1);
+    expect(last().text).toContain('*Type the interior colour*'); // still the open question
+
+    await say(a, 'o5', 'Tan');
+    expect(last().text).toContain('*Interior:* Tan');
+    await say(a, 'o6', '[Button Clicked: car_cancel | Cancel]', 'interactive');
+    expect(last().text).toContain('*Cancelled*');
+    expect(created).toHaveLength(0);
+    expect(await store.get(keys.pending(BOT, DEALER))).toBeNull();
+  });
+});
+
 // ── HTTP server ─────────────────────────────────────────────────────────────────────────
 
 describe('server', () => {
@@ -776,6 +920,7 @@ describe('server', () => {
       upload: vi.fn() as unknown as Deps['upload'],
       keepAlive: async (cookie) => cookie === 'ASP.NET_SessionId=good',
       reply: async (_s, t) => { replies.push(t); },
+      ask: async (_s, t) => { replies.push(t); },
       alert: async () => {},
       now: () => Date.now(),
     });

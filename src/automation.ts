@@ -23,12 +23,19 @@ import {
   createPurchase, keepAlive, listingUrl, loadPurchaseForm, normalizeSessionCookie, openSession, uploadPhoto,
   DealersipError, DealersipSessionExpiredError, type DealersipSession,
 } from './dealersip/client';
-import { carTitle, FIELD_PROMPTS, mergeDetails, missingFields, parseKeyValueText, type CarDetails } from './dealersip/parse';
+import { carTitle, mergeDetails, missingFields, parseKeyValueText, type CarDetails, type RequiredField } from './dealersip/parse';
 import { matchTrim, parseTrimOptions, tokens } from './dealersip/trims';
 import { readCarMessages, type VisionImage, type VisionResult } from './dealersip/vision';
 import * as replies from './replies';
-import { carsInBatch, differentCars, identify, modelChoices, priceLooksWrong } from './conflicts';
+import { carsInBatch, differentCars, identify, modelChoiceOptions, priceLooksWrong } from './conflicts';
+import {
+  ASK_ORDER, changeQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
+  type Ask, type Choice, type Question,
+} from './conversation';
 import { choosePlate, findRcInText, lookupRc, normalizeRc, rcDetails, type RcInfo } from './dealersip/rc';
+
+/** Message types whose content is text the dealer wrote or tapped. */
+const TEXT_TYPES = new Set(['text', 'interactive', 'button']);
 
 const LOCK_MS = 5 * 60_000;
 const BATCH_TTL_MS = 2 * 24 * 3600_000;
@@ -45,6 +52,11 @@ export interface PendingCar {
   /** Message ids of car photos already received (downloaded again at upload time). */
   photoMessageIds: string[];
   askedAt: number;
+  /** The question the bot asked last; the next message is read as its answer first. */
+  ask?: Ask;
+  /** Model the dealer picked from the Dealersip list. */
+  trimId?: number;
+  trimName?: string;
 }
 
 interface StoredMessage {
@@ -64,6 +76,8 @@ export interface Deps {
   /** true/false, or the result with refreshed cookies (see client.keepAlive). */
   keepAlive(cookie: string | null): Promise<boolean | { ok: boolean; cookie: string | null }>;
   reply(sender: Sender, text: string): Promise<void>;
+  /** A question with options: buttons/list when available, else the options as numbered text. */
+  ask(sender: Sender, text: string, choices: Choice[]): Promise<void>;
   /** `link`: the login link, put into the fallback template outside the 24-hour window. */
   alert(text: string, link?: string | null): Promise<void>;
   /** One-tap login link for the alert (see remote-login.ts); null when not set up. */
@@ -82,6 +96,17 @@ export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
     lookupRc,
     keepAlive: (cookie) => keepAlive(cfg.dealersip.baseUrl, cookie),
     async reply(sender, text) { await wapkit.sendText(sender.leadId, sender.botPhoneId, text); },
+    async ask(sender, text, choices) {
+      if (choices.length > 0 && cfg.wapkit.interactive) {
+        try {
+          await wapkit.sendOptions(sender.leadId, sender.botPhoneId, text, choices);
+          return;
+        } catch (error) {
+          log.warn('options_send_failed', { error }); // older Wapkit: numbered text below
+        }
+      }
+      await wapkit.sendText(sender.leadId, sender.botPhoneId, choices.length > 0 ? `${text}\n\n${numberedOptions(choices)}` : text);
+    },
     async alert(text, link) {
       if (!cfg.alertTo || !cfg.wapkit.botPhoneIds[0]) return;
       const t = cfg.alertTemplate;
@@ -151,7 +176,8 @@ export class CarAutomation {
     if (message.direction && message.direction !== 'INBOUND') return 'ignored';
     if (!isCarSender(this.cfg, sender.botPhoneId, sender.from)) return 'ignored';
 
-    const text = message.type === 'text' ? message.content ?? '' : '';
+    // Tapped buttons / list rows arrive as "[Button Clicked: id | title]".
+    const text = TEXT_TYPES.has(message.type) ? message.content ?? '' : '';
     if (isCancelWord(text)) {
       await this.store.del(keys.batch(sender.botPhoneId, sender.from), keys.pending(sender.botPhoneId, sender.from));
       await this.store.srem(keys.active, senderId(sender));
@@ -174,10 +200,20 @@ export class CarAutomation {
     const snapshot: StoredMessage = { id: message.id, type: message.type, content: message.content ?? '' };
     await this.store.set(keys.message(message.id), JSON.stringify(snapshot), { ttlMs: BATCH_TTL_MS });
     await this.store.rpush(keys.batch(sender.botPhoneId, sender.from), message.id);
+    // An answer to the open question ("54000", a tap, "2") is handled at once: the next question
+    // follows within a second or two, no waiting.
+    const heldRaw = await this.store.get(keys.pending(sender.botPhoneId, sender.from));
+    const held: PendingCar | null = heldRaw ? JSON.parse(heldRaw) : null;
+    if (held?.ask && interpretAnswer(held.ask, text).consumed) {
+      this.schedule(sender, 800);
+      log.info('answer_queued', { leadId: sender.leadId, field: held.ask.field });
+      return 'queued';
+    }
     this.schedule(sender, this.cfg.batchIdleMs);
     // Instant "received" once per car, only for messages that look like a car (a photo, "key: value"
     // details, an RC number or a car make): an auto-reply bot's "Thanks for your message" gets none.
-    if (looksLikeCar(message.type, text) && (await this.store.set(ackKey, '1', { nx: true, ttlMs: 10 * 60_000 }))) {
+    // Mid-conversation (a question is open) the next question is the answer, so no "Received".
+    if (!held?.ask && looksLikeCar(message.type, text) && (await this.store.set(ackKey, '1', { nx: true, ttlMs: 10 * 60_000 }))) {
       await this.deps.reply(sender, replies.received(Math.round(this.cfg.batchIdleMs / 1000))).catch((e) => log.warn('reply_failed', { error: e }));
     }
     log.info('message_queued', { leadId: sender.leadId, type: message.type });
@@ -320,9 +356,31 @@ export class CarAutomation {
         const raw = await this.store.get(keys.message(id));
         if (raw) messages.push(JSON.parse(raw));
       }
-      const texts = messages.filter((m) => m.type === 'text').map((m) => m.content)
+      const allTexts = messages.filter((m) => TEXT_TYPES.has(m.type)).map((m) => m.content)
         .concat(messages.filter((m) => m.type === 'image' && !/^📎/.test(m.content)).map((m) => m.content))
         .filter((t) => t && t.trim());
+
+      // Answers to the open question ("54000", "2", a tap) need no AI reading.
+      const answer: { details: CarDetails; action?: 'post' | 'change' | 'cancel'; changeField?: RequiredField; trim?: { id: number; name: string }; other?: boolean; any: boolean } = { details: {}, any: false };
+      const texts: string[] = [];
+      for (const t of allTexts) {
+        const r = interpretAnswer(pending?.ask, t);
+        if (!r.consumed) { texts.push(t); continue; }
+        answer.any = true;
+        answer.details = mergeDetails(answer.details, r.details);
+        if (r.action) answer.action = r.action;
+        if (r.changeField) answer.changeField = r.changeField;
+        if (r.trim) answer.trim = r.trim;
+        if (r.other) answer.other = true;
+      }
+      if (answer.action === 'cancel') {
+        await this.store.del(keys.pending(botPhoneId, from));
+        await this.store.lshift(batchKey, ids.length);
+        for (const id of ids) await this.store.del(keys.message(id));
+        await this.store.srem(keys.active, senderId(sender));
+        await this.deps.reply(sender, replies.cancelled());
+        return;
+      }
       const imageMessages = messages.filter((m) => m.type === 'image').slice(0, this.cfg.maxPhotos + 2);
 
       const downloaded: Array<{ id: string; bytes: Uint8Array; mimeType: string }> = [];
@@ -386,7 +444,7 @@ export class CarAutomation {
         fromRc = null;
       } else if (rc && !rc.found) {
         notes.push(rc.temporary ? replies.rcUnavailable(rc.rc) : replies.rcNotFound(rc.rc, rc.error));
-      } else if (rc?.found) {
+      } else if (rc?.found && normalizeRc(held?.details.registration) !== rc.rc) { // shown once, when new
         notes.push(replies.rcFound(rc.rc, [rc.trimName ?? rc.makerModel, rc.year, rc.fuel, rc.vin && `VIN ${rc.vin}`].filter(Boolean).join(', ')));
       }
       const rcColor = fromRc?.exteriorColor;
@@ -399,12 +457,13 @@ export class CarAutomation {
         vision.details,
         fromRc,
         keyValue,
+        answer.details,
       );
       if (!details.exteriorColor && rcColor) details.exteriorColor = rcColor;
       if (rcMismatch) delete details.registration;
       else if (rcNumber) details.registration = rcNumber; // "MH 12 AB 1234" -> "MH12AB1234"
       // A corrected model ("model: Mahindra Thar LX") drops the variant read for the old model.
-      if (keyValue.model && !keyValue.variant) delete details.variant;
+      if ((keyValue.model || answer.details.model) && !keyValue.variant) delete details.variant;
       // Conflict 4: a price that cannot be right (Rs 100, Rs 50 crore) is never posted.
       if (priceLooksWrong(details.price)) {
         notes.push(replies.priceLooksWrong(details.price!));
@@ -432,21 +491,35 @@ export class CarAutomation {
         if (first && makes.has(first) && !tokens(details.make).includes(first)) delete details.make;
       }
       // Dealersip resolves the RC to its own trim; a "model:" typed by the dealer still overrides it.
+      const typedModel = !!(keyValue.model || answer.details.model);
       let trim = null as ReturnType<typeof matchTrim>;
-      if (rc?.trimId && !rcMismatch && !keyValue.model) {
+      if (answer.trim) {
+        trim = { trim: answer.trim, score: 100 };
+      } else if (typedModel) {
+        trim = matchTrim(trimOptions, details);
+      } else if (rc?.trimId && !rcMismatch) {
         trim = { trim: trimOptions.find((o) => o.id === rc.trimId) ?? { id: rc.trimId, name: rc.trimName ?? '' }, score: 100 };
-        delete details.variant;
+      } else if (held?.trimId) {
+        trim = { trim: { id: held.trimId, name: held.trimName ?? '' }, score: 100 };
       } else {
         trim = matchTrim(trimOptions, details);
       }
-      const title = carTitle(details);
+      if (trim && trim.score === 100) delete details.variant;
+      const title = trim ? [details.year, trim.trim.name].filter(Boolean).join(' ') : carTitle(details);
       const missing = missingFields(details, !!trim);
+      const keep = (ask?: Ask): PendingCar => ({
+        details, photoMessageIds: photoIds, askedAt: this.deps.now(), ask,
+        ...(trim && trim.score === 100 ? { trimId: trim.trim.id, trimName: trim.trim.name } : {}),
+      });
 
       // Bot-to-bot loop guard: the sender's phone may run its own auto-reply bot ("Thanks for your
       // message..."). Never answer a batch that holds no car, and never repeat the same question
       // when nothing new arrived, unless the dealer explicitly sent "done".
       const nothingFound = !held && newPhotos.length === 0 && !hasCarInfo(details);
-      const nothingNew = !!held && !asked && sameJson(held.details, details) && sameJson(held.photoMessageIds, photoIds);
+      // A car-like message (photo, details, RC, make) during an open question gets the question again;
+      // an auto-reply bot's text does not.
+      const carLike = imageMessages.length > 0 || texts.some((t) => looksLikeCar('text', t));
+      const nothingNew = !!held && !asked && !answer.any && !(held.ask && carLike) && sameJson(held.details, details) && sameJson(held.photoMessageIds, photoIds);
       if (missing.length > 0 && (nothingFound || nothingNew)) {
         await this.store.lshift(batchKey, ids.length);
         for (const id of ids) await this.store.del(keys.message(id));
@@ -455,17 +528,41 @@ export class CarAutomation {
         return;
       }
 
-      if (missing.length > 0) {
-        const car: PendingCar = { details, photoMessageIds: photoIds, askedAt: this.deps.now() };
-        await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(car), { ttlMs: PENDING_TTL_MS });
+      // What to ask next: a field the dealer chose to change, "Other" for the same field, the change
+      // list, or the first missing detail. One question at a time.
+      let question: Question | null = null;
+      const lastField = held?.ask?.field;
+      if (answer.changeField) question = questionFor(answer.changeField, { modelOptions: modelChoiceOptions(trimOptions, details, 9), modelGiven: details.model });
+      else if (answer.other && lastField && lastField !== 'confirm' && lastField !== 'change') question = questionFor(lastField, { noChoices: true });
+      else if (answer.action === 'change') question = changeQuestion();
+      else if (missing.length > 0) {
+        const field = ASK_ORDER.find((f) => missing.includes(f))!;
+        // Same question still open after "Other": keep asking it without options.
+        const typing = lastField === field && held?.ask?.choices.length === 0;
+        question = questionFor(field, { modelOptions: field === 'model' ? modelChoiceOptions(trimOptions, details, 9) : [], modelGiven: details.model ? carTitle(details) : undefined, noChoices: typing && field !== 'model' && field !== 'price' && field !== 'kilometers' && field !== 'year' && field !== 'vin' });
+      }
+      if (question) {
+        await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(keep(question.ask)), { ttlMs: PENDING_TTL_MS });
         await this.store.lshift(batchKey, ids.length);
-        await this.deps.reply(sender, replies.missingDetails({
-          title, missing, notes,
-          modelChoices: missing.includes('model') ? modelChoices(trimOptions, details) : [],
-          modelGiven: !!(details.make || details.model),
-          suggestRc: !rcNumber,
-        }));
-        log.info('waiting_for_details', { leadId, missing });
+        for (const id of ids) if (!photoIds.includes(id)) await this.store.del(keys.message(id));
+        await this.deps.ask(sender, replies.questionMessage(title, summaryLine(details, trim?.trim.name ?? null, photoIds.length), notes, question.text), question.ask.choices);
+        log.info('waiting_for_details', { leadId, missing, asking: question.ask.field });
+        return;
+      }
+
+      // Everything is there. Show it and ask before posting, unless the dealer already said "post"
+      // (or "done" on the summary), or confirmation is switched off.
+      const confirmed = answer.action === 'post' || (asked && lastField === 'confirm') || !this.cfg.confirmBeforePost;
+      if (!confirmed) {
+        const q = confirmQuestion();
+        await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(keep(q.ask)), { ttlMs: PENDING_TTL_MS });
+        await this.store.lshift(batchKey, ids.length);
+        await this.deps.ask(sender, replies.readyToPost({
+          trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
+          color: details.exteriorColor, interior: details.interiorColor, rc: details.registration, vin: details.vin, photos: photoIds.length,
+          notes,
+        }) + '\n\n' + q.text, q.ask.choices);
+        log.info('waiting_for_confirm', { leadId });
         return;
       }
 

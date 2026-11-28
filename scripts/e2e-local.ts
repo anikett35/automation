@@ -92,7 +92,7 @@ async function main() {
   const base = loadConfig();
   const cfg: Config = {
     ...base,
-    wapkit: { baseUrl: wapkitUrl, apiKey: API_KEY, webhookSecret: SECRET, botPhoneIds: [BOT] },
+    wapkit: { baseUrl: wapkitUrl, apiKey: API_KEY, webhookSecret: SECRET, botPhoneIds: [BOT], interactive: false },
     allowedSenders: [DEALER],
     batchIdleMs: 3_000,
     stateFile: 'state/e2e-state.json',

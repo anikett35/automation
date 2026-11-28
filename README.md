@@ -84,6 +84,15 @@ curl -X POST https://automation.spedrix.com/admin/dealersip-session \
 ```
 Or on the server: `npm run session:set -- --cookie "ASP.NET_SessionId=<value>"`.
 
+## Dealer conversation on WhatsApp
+
+The dealer sends photos and whatever details they have (any format, any language mix). 30 seconds
+later the bot asks for what is missing, **one question at a time**, with options to tap (or reply
+with the number): "How many kilometres?" -> `54000`, "Interior colour?" -> **Beige**. Plain answers
+are enough (`7.85 lakh`, `54000`, `haan`); a longer message is read normally instead. When
+everything is there it shows the full listing with **Post now / Change / Cancel**; nothing is posted
+before "Post now" (`CONFIRM_BEFORE_POST=1`). `src/conversation.ts`.
+
 ## Dealer commands on WhatsApp
 
 - send details + photos, then wait 3 minutes or send **done**

@@ -22,11 +22,15 @@ export interface Config {
     apiKey: string;
     /** Secret of the Wapkit webhook (Settings → Webhooks); verifies X-Wapkit-Signature. */
     webhookSecret: string;
+    /** Send options as WhatsApp buttons/lists (needs Wapkit's interactive send). Off = numbered text. */
+    interactive: boolean;
     /** Wapkit/Meta phone number ids that receive cars (e.g. +91 98230 15151 = 1275683485624949). */
     botPhoneIds: string[];
   };
   /** Numbers (digits) allowed to send cars. Empty = nobody. */
   allowedSenders: string[];
+  /** Show a summary with "Post now / Change / Cancel" before posting (CONFIRM_BEFORE_POST, default on). */
+  confirmBeforePost: boolean;
   /** A batch is processed after this long without a new message from the sender. */
   batchIdleMs: number;
   dealersip: {
@@ -96,9 +100,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       apiKey: env.WAPKIT_API_KEY ?? '',
       webhookSecret: env.WAPKIT_WEBHOOK_SECRET ?? '',
       botPhoneIds: list(env.WAPKIT_BOT_PHONE_IDS),
+      interactive: env.WAPKIT_INTERACTIVE === '1' || env.WAPKIT_INTERACTIVE === 'true',
     },
     allowedSenders: list(env.ALLOWED_SENDERS).map(normalizePhone).filter(Boolean),
     batchIdleMs: int(env.BATCH_IDLE_SECONDS, 180) * 1000,
+    confirmBeforePost: !(env.CONFIRM_BEFORE_POST === '0' || env.CONFIRM_BEFORE_POST === 'false'),
     dealersip: {
       baseUrl: (env.DEALERSIP_BASE_URL || 'https://app.dealersip.com').replace(/\/+$/, ''),
       seller: {

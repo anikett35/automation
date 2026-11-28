@@ -150,3 +150,27 @@ export function loginNeeded(link: string | null): string {
 export function plateRead(rc: string): string {
   return `*Number plate read from the photos:* ${rc}\nIf this is wrong, send the correct one, example: rc: MH12AB1234`;
 }
+
+/** A single question: what the bot has so far, any notes, then the question. */
+export function questionMessage(title: string, summary: string, notes: string[], question: string): string {
+  return [`*${title || 'Car received'}*\n${summary}`, ...notes, question].join('\n\n');
+}
+
+/** Everything the listing will show, before the dealer confirms. */
+export function readyToPost(r: {
+  trimName: string; year?: number; price: number; kilometers: number; color?: string; interior?: string;
+  rc?: string; vin?: string; photos: number; notes?: string[];
+}): string {
+  const rows = [
+    `*Car:* ${r.trimName}`,
+    r.year ? `*Year:* ${r.year}` : null,
+    `*Price:* ${rupees(r.price)}`,
+    `*Kilometres:* ${r.kilometers.toLocaleString('en-IN')} km`,
+    r.color ? `*Colour:* ${r.color}` : null,
+    r.interior ? `*Interior:* ${r.interior}` : null,
+    r.rc ? `*RC:* ${r.rc}` : null,
+    r.vin ? `*VIN:* ${r.vin}` : null,
+    `*Photos:* ${r.photos}`,
+  ].filter(Boolean).join('\n');
+  return ['*Ready to post*', rows, ...(r.notes ?? [])].join('\n\n');
+}

@@ -87,6 +87,21 @@ export class WapkitClient {
     return body;
   }
 
+  /**
+   * Text with tap options: WhatsApp reply buttons (up to 3 short options) or a list (up to 10).
+   * Needs Wapkit's `type: "interactive"` send; callers fall back to numbered text on an error.
+   */
+  async sendOptions(leadId: string, botPhoneId: string, text: string, options: Array<{ id: string; title: string; description?: string }>, buttonText = 'Choose'): Promise<unknown> {
+    const res = await this.fetcher(`${this.baseUrl}/api/v1/messages/send`, {
+      method: 'POST',
+      headers: this.headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ leadId, botPhoneId, type: 'interactive', text, options, buttonText }),
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) throw new WapkitError(`Wapkit send options: HTTP ${res.status} ${JSON.stringify(body).slice(0, 200)}`, res.status);
+    return body;
+  }
+
   /** Sends a WhatsApp text to a phone number (used for alerts). */
   /**
    * Text to a number. `fallbackTemplate` is sent instead when the number has not messaged in the
