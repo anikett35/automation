@@ -309,10 +309,10 @@ export class CarAutomation {
     // Dealersip issued a new session cookie (e.g. logged back in with "keep me signed in"): keep it.
     if (alive && typeof check === 'object' && check.cookie && check.cookie !== stored) {
       await this.store.set(keys.session, check.cookie);
-      log.info('session_refreshed');
+      log.info('session_refreshed', { hasAndv: /(^|;\s*)andv=/.test(check.cookie) });
     }
     if (!alive && this.sessionAlive) {
-      log.error('session_lost', { hint: 'Log in to Dealersip and store the new session (POST /admin/dealersip-session or npm run session:set).' });
+      log.error('session_lost', { hasAndv: !!stored && /(^|;\s*)andv=/.test(stored), hint: 'Log in to Dealersip and store the new session (POST /admin/dealersip-session or npm run session:set).' });
       await this.sendLoginAlert();
     }
     if (alive && !this.sessionAlive) log.info('session_restored');
