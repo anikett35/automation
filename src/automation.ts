@@ -297,7 +297,26 @@ export class CarAutomation {
   }
 
   /** Called every few minutes: keeps the login alive; alerts once when it is lost. */
-  async keepAliveTick(): Promise<boolean> {
+  private keepAliveChain: Promise<unknown> = Promise.resolve();
+
+  /** One keep-alive at a time: two checks using the same single-use login cookie would cancel each other. */
+  keepAliveTick(): Promise<boolean> {
+    const run = this.keepAliveChain.then(() => this.keepAliveOnce(), () => this.keepAliveOnce());
+    this.keepAliveChain = run.catch(() => false);
+    return run;
+  }
+
+  /** Dealersip may hand out a new login cookie on any call: always keep the newest one. */
+  private async persistCookie(session: DealersipSession): Promise<void> {
+    const now = typeof session.cookieHeader === 'function' ? session.cookieHeader() : null;
+    const stored = await this.getSession();
+    if (now && stored && now !== stored) {
+      await this.store.set(keys.session, now);
+      log.info('session_cookie_updated', { andvChanged: cookieValue(stored, 'andv') !== cookieValue(now, 'andv') });
+    }
+  }
+
+  private async keepAliveOnce(): Promise<boolean> {
     const stored = await this.getSession();
     let check = await this.deps.keepAlive(stored);
     // One failed ping is often a network blip or Render waking up: check again before alerting.
@@ -309,7 +328,7 @@ export class CarAutomation {
     // Dealersip issued a new session cookie (e.g. logged back in with "keep me signed in"): keep it.
     if (alive && typeof check === 'object' && check.cookie && check.cookie !== stored) {
       await this.store.set(keys.session, check.cookie);
-      log.info('session_refreshed', { hasAndv: /(^|;\s*)andv=/.test(check.cookie) });
+      log.info('session_refreshed', { hasAndv: /(^|;\s*)andv=/.test(check.cookie), andvChanged: !!stored && cookieValue(stored, 'andv') !== cookieValue(check.cookie, 'andv') });
     }
     if (!alive && this.sessionAlive) {
       log.error('session_lost', { hasAndv: !!stored && /(^|;\s*)andv=/.test(stored), hint: 'Log in to Dealersip and store the new session (POST /admin/dealersip-session or npm run session:set).' });
@@ -433,6 +452,7 @@ export class CarAutomation {
 
       const session = this.deps.openDealersip(await this.getSession());
       const formHtml = await this.deps.loadForm(session);
+      await this.persistCookie(session);
       const trimOptions = parseTrimOptions(formHtml);
 
       // RC number ("rc: MH12AB1234" or a plate written in the text): Dealersip's RC lookup fills
@@ -625,6 +645,7 @@ export class CarAutomation {
       }
       for (const id of ids) await this.store.del(keys.message(id));
 
+      await this.persistCookie(session);
       const link = listingUrl(this.cfg.dealersip.siteUrl, details.make, trim!.trim.name, pid);
       await this.deps.reply(sender, replies.listed({
         trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
@@ -646,4 +667,9 @@ export class CarAutomation {
       if ((await this.store.get(lockKey)) === token) await this.store.del(lockKey);
     }
   }
+}
+
+function cookieValue(header: string, name: string): string | null {
+  const m = header.split(';').map((p) => p.trim()).find((p) => p.startsWith(`${name}=`));
+  return m ? m.slice(name.length + 1) : null;
 }
