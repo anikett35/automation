@@ -10,7 +10,7 @@ import { FileStore, MemoryStore, keys } from '../src/store';
 import { parseMessageReceived, verifySignature, WapkitClient, type MessageReceivedEvent } from '../src/wapkit';
 import { mergeDetails, missingFields, parseIndianNumber, parseKeyValueText } from '../src/dealersip/parse';
 import { matchTrim, parseTrimOptions, type TrimOption } from '../src/dealersip/trims';
-import { findRcInText, makeFromTrim, normalizeRc, parseRcResponse, rcDetails } from '../src/dealersip/rc';
+import { choosePlate, findRcInText, makeFromTrim, normalizeRc, parseRcResponse, rcDetails } from '../src/dealersip/rc';
 import { parseImageReading, readCarMessages, type VisionProvider } from '../src/dealersip/vision';
 import { buildPurchaseFields, DealersipError, DealersipSessionExpiredError, extractToken, listingUrl, keepAlive, normalizeSessionCookie } from '../src/dealersip/client';
 import { CarAutomation, type Deps, type Sender } from '../src/automation';
@@ -725,6 +725,16 @@ describe('remote login', () => {
 const RC_SAMPLE = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'docs', 'dealersip-rc-sample.json'), 'utf8'));
 
 describe('rc', () => {
+  it('chooses the plate from several photo readings', () => {
+    // Real Ertiga test 2026-11-28: 5 photos read MH08AN5571, one misread N as W.
+    expect(choosePlate(['MH08AN5571', 'MH08AN5571', 'MH08AW5571', 'MH08AN5571', 'MH08AN5571', 'MH08AN5571'])).toBe('MH08AN5571');
+    expect(choosePlate(['MH08AN5571'])).toBe('MH08AN5571');
+    expect(choosePlate(['MH08AN5571', 'MH08AW5571'])).toBe('MH08AN5571'); // one character apart: a misread
+    expect(choosePlate(['MH08AN5571', 'MH31CD1234'])).toBeNull();         // another car, no majority
+    expect(choosePlate(['MH08AN5571', 'MH08AN5571', 'MH31CD1234'])).toBe('MH08AN5571');
+    expect(choosePlate([])).toBeNull();
+  });
+
   it('normalizes RC numbers and finds them in text', () => {
     expect(normalizeRc('mh 12 ab 1234')).toBe('MH12AB1234');
     expect(normalizeRc('MH-12-AB-1234')).toBe('MH12AB1234');

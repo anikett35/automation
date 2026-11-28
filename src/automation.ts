@@ -28,7 +28,7 @@ import { matchTrim, parseTrimOptions, tokens } from './dealersip/trims';
 import { readCarMessages, type VisionImage, type VisionResult } from './dealersip/vision';
 import * as replies from './replies';
 import { carsInBatch, differentCars, identify, modelChoices, priceLooksWrong } from './conflicts';
-import { findRcInText, lookupRc, normalizeRc, rcDetails, type RcInfo } from './dealersip/rc';
+import { choosePlate, findRcInText, lookupRc, normalizeRc, rcDetails, type RcInfo } from './dealersip/rc';
 
 const LOCK_MS = 5 * 60_000;
 const BATCH_TTL_MS = 2 * 24 * 3600_000;
@@ -372,10 +372,8 @@ export class CarAutomation {
 
       // RC number ("rc: MH12AB1234" or a plate written in the text): Dealersip's RC lookup fills
       // VIN, make/model/trim, year, fuel, owners and insurance, so the dealer types much less.
-      // No RC written anywhere: use the number plate read from the photos, when all photos that
-      // show a plate agree on one number (a different plate = maybe another car in the picture).
-      const plates = [...new Set(vision.plates ?? [])];
-      const plateRc = plates.length === 1 ? plates[0] : null;
+      // No RC written anywhere: use the number plate read from the photos (see choosePlate).
+      const plateRc = choosePlate(vision.plates ?? []);
       const rcNumber = normalizeRc(keyValue.registration) ?? findRcInText(texts) ?? normalizeRc(held?.details.registration) ?? plateRc;
       if (rcNumber && rcNumber === plateRc && !normalizeRc(held?.details.registration)) notes.push(replies.plateRead(plateRc));
       const rc = rcNumber ? await this.rcInfo(session, rcNumber, formHtml) : null;

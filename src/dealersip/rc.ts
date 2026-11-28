@@ -166,3 +166,21 @@ export function rcDetails(info: RcInfo): CarDetails {
   if (info.insuranceUpto) out.insurance = `Valid till ${info.insuranceUpto}`;
   return out;
 }
+
+/**
+ * The car's plate from several photo readings, or null when unsure. The most frequent reading wins
+ * when every other reading is one misread character away from it ("MH08AW5571" for MH08AN5571) or
+ * it is seen more often than all others together. A clearly different plate (another car in the
+ * picture) with no majority gives null.
+ */
+export function choosePlate(readings: string[]): string | null {
+  if (readings.length === 0) return null;
+  const counts = new Map<string, number>();
+  for (const p of readings) counts.set(p, (counts.get(p) ?? 0) + 1);
+  const [best, bestCount] = [...counts].sort((x, y) => y[1] - x[1])[0];
+  const others = [...counts].filter(([p]) => p !== best);
+  const oneOff = (p: string) => p.length === best.length && [...p].filter((c, i) => c !== best[i]).length <= 1;
+  if (others.every(([p]) => oneOff(p))) return best;
+  const rest = others.reduce((n, [, c]) => n + c, 0);
+  return bestCount >= 2 && bestCount > rest ? best : null;
+}
