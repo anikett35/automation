@@ -164,6 +164,24 @@ describe('vision', () => {
     expect(r.detailCardIndexes).toEqual([0]);
     expect(r.carPhotoIndexes).toEqual([1, 2]);
   });
+
+  it('never sends undefined request options, and a failing text reading does not throw', async () => {
+    // Render crash 2026-11-28: the text call passed { timeout: undefined }, the OpenAI library threw
+    // "timeout must be an integer" in a background promise and the process exited.
+    const options: Array<Record<string, unknown>> = [];
+    const create = vi.fn(async (_body: unknown, opts: Record<string, unknown>) => {
+      options.push(opts);
+      if (Object.values(opts).some((v) => v === undefined)) throw new Error('timeout must be an integer');
+      return { choices: [{ message: { content: '{"kind":"car_photo","details":{}}' } }] };
+    });
+    const provider = { provider: 't', model: 'm', client: { chat: { completions: { create } } } } as unknown as VisionProvider;
+    const r = await readCarMessages({ texts: ['Maruti Baleno 2016'], images: [{ index: 0, bytes: new Uint8Array([1]), mimeType: 'image/jpeg' }] }, provider);
+    expect(options.every((o) => Object.values(o).every((v) => v !== undefined))).toBe(true);
+    expect(r.carPhotoIndexes).toEqual([0]);
+
+    const failing = { provider: 't', model: 'm', client: { chat: { completions: { create: vi.fn(async () => { throw new Error('AI down'); }) } } } } as unknown as VisionProvider;
+    await expect(readCarMessages({ texts: ['Maruti Baleno 2016'], images: [] }, failing)).resolves.toMatchObject({ details: {} });
+  });
 });
 
 describe('dealersip form', () => {

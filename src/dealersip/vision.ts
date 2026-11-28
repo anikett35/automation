@@ -126,7 +126,11 @@ async function ask(p: VisionProvider, system: string, content: unknown, opts: { 
       { role: 'system', content: system },
       { role: 'user', content: content as never },
     ],
-  }, { timeout: opts.timeoutMs, maxRetries: opts.maxRetries });
+  // Only options that are set: the OpenAI library rejects "timeout: undefined".
+  }, {
+    ...(opts.timeoutMs !== undefined ? { timeout: opts.timeoutMs } : {}),
+    ...(opts.maxRetries !== undefined ? { maxRetries: opts.maxRetries } : {}),
+  });
   return parseJsonObject(res.choices[0]?.message?.content ?? '');
 }
 
@@ -169,7 +173,11 @@ export async function readCarMessages(
     }
   };
   const text = input.texts.map((t) => t.trim()).filter(Boolean).join('\n---\n');
-  const textReading = text ? ask(p, TEXT_PROMPT, text).then((r) => sanitizeDetails(r.details)) : Promise.resolve({} as CarDetails);
+  // Runs while the photos are read. A failure must not crash the process: the typed "key: value"
+  // details still work without it.
+  const textReading: Promise<CarDetails> = text
+    ? ask(p, TEXT_PROMPT, text).then((r) => sanitizeDetails(r.details)).catch(() => ({}))
+    : Promise.resolve({});
   for (let i = 0; i < input.images.length; i += 6) {
     readings.push(...(await Promise.all(input.images.slice(i, i + 6).map(readOne))));
   }

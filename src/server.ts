@@ -143,5 +143,8 @@ async function main() {
 
 // Started directly (npm start), not imported by tests.
 if (/[\\/]server\.(ts|js)$/.test(process.argv[1] ?? '')) {
+  // One bad step must never take the whole service down (and loop on restart): log it instead.
+  process.on('unhandledRejection', (error) => log.error('unhandled_rejection', { error }));
+  process.on('uncaughtException', (error) => log.error('uncaught_exception', { error }));
   main().catch((error) => { log.error('startup_failed', { error }); process.exit(1); });
 }
