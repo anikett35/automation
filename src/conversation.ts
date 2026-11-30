@@ -26,9 +26,13 @@ export interface Ask {
   choices: Choice[];
 }
 
+export interface Channels { facebook: boolean; instagram: boolean }
+
 export interface Answer {
   /** The message was an answer to the open question (it needs no AI reading). */
   consumed: boolean;
+  /** Where to post (website is always done by Dealersip). Undefined = all. */
+  channels?: Channels;
   details?: CarDetails;
   action?: 'post' | 'change' | 'cancel';
   /** Dealer picked a field to change (from the "Change" list). */
@@ -94,9 +98,11 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
   if (tapped && !choice) return tapped === 'car_cancel' ? { consumed: true, action: 'cancel' } : { consumed: true };
 
   if (ask.field === 'confirm') {
-    if (choice?.id === 'car_post' || YES.test(raw)) return { consumed: true, action: 'post' };
-    if (choice?.id === 'car_change' || CHANGE.test(raw)) return { consumed: true, action: 'change' };
+    const channels = CHANNEL_CHOICES[choice?.id ?? ''];
+    if (channels) return { consumed: true, action: 'post', channels };
     if (choice?.id === 'car_cancel' || NO.test(raw)) return { consumed: true, action: 'cancel' };
+    if (YES.test(raw)) return { consumed: true, action: 'post' };
+    if (CHANGE.test(raw)) return { consumed: true, action: 'change' };
     return NOT_AN_ANSWER;
   }
   if (ask.field === 'change') {
@@ -210,14 +216,24 @@ export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOpt
   }
 }
 
+/** Where to post. Website is always done (Dealersip). The caption is always made by the bot. */
+export const CHANNEL_CHOICES: Record<string, Channels> = {
+  car_web: { facebook: false, instagram: false },
+  car_fb: { facebook: true, instagram: false },
+  car_ig: { facebook: false, instagram: true },
+  car_all: { facebook: true, instagram: true },
+};
+
 export function confirmQuestion(): Question {
   return {
     ask: { field: 'confirm', choices: [
-      { id: 'car_post', title: 'Post now' },
-      { id: 'car_change', title: 'Change' },
+      { id: 'car_web', title: 'Website only' },
+      { id: 'car_fb', title: 'Website + Facebook' },
+      { id: 'car_ig', title: 'Website + Instagram' },
+      { id: 'car_all', title: 'All (Website + Facebook + Instagram)' },
       { id: 'car_cancel', title: 'Cancel' },
     ] },
-    text: '*Post this car on the website?*',
+    text: '*Where do you want to post this car?*',
   };
 }
 

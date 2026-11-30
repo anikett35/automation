@@ -28,10 +28,10 @@ import { matchTrim, parseTrimOptions, tokens } from './dealersip/trims';
 import { readCarMessages, type VisionImage, type VisionResult } from './dealersip/vision';
 import * as replies from './replies';
 import { carsInBatch, differentCars, identify, modelChoiceOptions, priceLooksWrong } from './conflicts';
-import { carCaption, facebookEnabled, pageConfig, postCarToPage, type FacebookPhoto } from './facebook';
+import { carCaption, facebookEnabled, type FacebookPhoto } from './facebook';
 import { makeEnabled, sendToMake, type MakePayload } from './make';
+import type { Channels } from './conversation';
 import { storePhoto } from './media-store';
-import { publishInstagramPhoto } from './instagram';
 import {
   ASK_ORDER, changeQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
   type Ask, type Choice, type Question,
@@ -89,11 +89,8 @@ export interface Deps {
   loginLink?(): string | null;
   now(): number;
   /** Posts the car to the Facebook Page (see facebook.ts). Left out in tests. */
-  facebookPost?(caption: string, photos: FacebookPhoto[]): Promise<void>;
   /** Sends the car to Make.com, which posts it to Facebook. */
   makePost?(payload: MakePayload): Promise<void>;
-  /** Posts one photo to Instagram (see instagram.ts). */
-  instagramPost?(caption: string, imageUrl: string): Promise<void>;
 }
 
 export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
@@ -125,9 +122,7 @@ export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
         t.name ? { name: t.name, language: t.language, params: [link ?? 'npm run session:capture'] } : undefined);
     },
     now: () => Date.now(),
-    async facebookPost(caption, photos) { await postCarToPage(await pageConfig(cfg.facebook), caption, photos); },
     async makePost(payload) { await sendToMake(cfg.make, payload); },
-    async instagramPost(caption, imageUrl) { await publishInstagramPhoto(cfg.facebook, (await pageConfig(cfg.facebook)).token, imageUrl, caption); },
   };
 }
 
@@ -352,47 +347,26 @@ export class CarAutomation {
     return alive;
   }
 
-  /** Posts the first car photo to Instagram. Returns a note for the dealer, or null when Instagram is off. */
-  private async postOnInstagram(caption: string, photos: FacebookPhoto[]): Promise<string | null> {
-    if (!this.deps.instagramPost || !facebookEnabled(this.cfg.facebook)) return null;
-    if (photos.length === 0) return '*Instagram:* not posted, no photos.';
-    if (!this.cfg.mediaBaseUrl) return '*Instagram:* not posted, server setting missing.';
-    try {
-      const photo = photos[0];
-      await this.deps.instagramPost(caption, `${this.cfg.mediaBaseUrl}/media/${storePhoto(photo.bytes, photo.mimeType)}`);
-      return '*Instagram:* posted.';
-    } catch (error) {
-      log.error('instagram_post_failed', { error: error instanceof Error ? error.message : String(error) });
-      return '*Instagram:* not posted this time. The website listing is done.';
+  /**
+   * Posts the car to the channels the dealer chose (Facebook / Instagram) through Make.com.
+   * Returns a note for the dealer, or null when nothing is posted.
+   */
+  private async postSocial(caption: string, photos: FacebookPhoto[], link: string | null, stockNumber: string, channels: Channels): Promise<string | null> {
+    if (!channels.facebook && !channels.instagram) return null;
+    if (!makeEnabled(this.cfg.make) || !this.deps.makePost) return '*Facebook / Instagram:* not sent, Make is not set up.';
+    if (photos.length === 0) return '*Facebook / Instagram:* not sent, no photos.';
+    if (!this.cfg.mediaBaseUrl) {
+      log.warn('make_skipped', { reason: 'MEDIA_BASE_URL is not set' });
+      return '*Facebook / Instagram:* not sent, server setting missing.';
     }
-  }
-
-  /** Posts the car to the Facebook Page. Returns a note for the dealer, or null when Facebook is off. */
-  private async postOnFacebook(caption: string, photos: FacebookPhoto[], link: string | null, stockNumber: string): Promise<string | null> {
-    if (makeEnabled(this.cfg.make)) {
-      if (!this.deps.makePost) return null;
-      if (photos.length === 0) return '*Facebook:* not sent, no photos.';
-      if (!this.cfg.mediaBaseUrl) {
-        log.warn('make_skipped', { reason: 'MEDIA_BASE_URL is not set' });
-        return '*Facebook:* not sent, server setting missing.';
-      }
-      try {
-        const urls = photos.map((p) => `${this.cfg.mediaBaseUrl}/media/${storePhoto(p.bytes, p.mimeType)}`);
-        await this.deps.makePost({ caption, link, stockNumber, photos: urls });
-        return '*Facebook:* sent to Make.';
-      } catch (error) {
-        log.error('make_post_failed', { error: error instanceof Error ? error.message : String(error) });
-        return '*Facebook:* not sent this time. The website listing is done.';
-      }
-    }
-    if (!facebookEnabled(this.cfg.facebook) || !this.deps.facebookPost) return null;
-    if (photos.length === 0) return '*Facebook:* not posted, no photos.';
     try {
-      await this.deps.facebookPost(caption, photos);
-      return '*Facebook:* posted.';
+      const urls = photos.map((p) => `${this.cfg.mediaBaseUrl}/media/${storePhoto(p.bytes, p.mimeType)}`);
+      await this.deps.makePost({ caption, link, stockNumber, photos: urls, photoUrl: urls[0], channels });
+      const where = [channels.facebook ? 'Facebook' : null, channels.instagram ? 'Instagram' : null].filter(Boolean).join(' and ');
+      return `*${where}:* sent.`;
     } catch (error) {
-      log.error('facebook_post_failed', { error: error instanceof Error ? error.message : String(error) });
-      return '*Facebook:* not posted this time. The website listing is done.';
+      log.error('make_post_failed', { error: error instanceof Error ? error.message : String(error) });
+      return '*Facebook / Instagram:* not sent this time. The website listing is done.';
     }
   }
 
@@ -444,7 +418,7 @@ export class CarAutomation {
         .filter((t) => t && t.trim());
 
       // Answers to the open question ("54000", "2", a tap) need no AI reading.
-      const answer: { details: CarDetails; action?: 'post' | 'change' | 'cancel'; changeField?: RequiredField; trim?: { id: number; name: string }; other?: boolean; any: boolean } = { details: {}, any: false };
+      const answer: { details: CarDetails; action?: 'post' | 'change' | 'cancel'; channels?: Channels; changeField?: RequiredField; trim?: { id: number; name: string }; other?: boolean; any: boolean } = { details: {}, any: false };
       const texts: string[] = [];
       for (const t of allTexts) {
         const r = interpretAnswer(pending?.ask, t);
@@ -452,6 +426,7 @@ export class CarAutomation {
         answer.any = true;
         answer.details = mergeDetails(answer.details, r.details);
         if (r.action) answer.action = r.action;
+        if (r.channels) answer.channels = r.channels;
         if (r.changeField) answer.changeField = r.changeField;
         if (r.trim) answer.trim = r.trim;
         if (r.other) answer.other = true;
@@ -711,12 +686,12 @@ export class CarAutomation {
         trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
         color: details.exteriorColor, rc: details.registration, link,
       });
-      const fbNote = await this.postOnFacebook(socialCaption, fbPhotos, link, stockNumber);
-      const igNote = await this.postOnInstagram(socialCaption, fbPhotos);
+      const channels = answer.channels ?? { facebook: true, instagram: true };
+      const socialNote = await this.postSocial(socialCaption, fbPhotos, link, stockNumber, channels);
       await this.deps.reply(sender, replies.listed({
         trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
         color: details.exteriorColor, rc: details.registration, pid, uploaded, photos: photoIds.length, link,
-        notes: [...notes.filter((n) => !n.startsWith('*From RC')), ...(fbNote ? [fbNote] : []), ...(igNote ? [igNote] : [])],
+        notes: [...notes.filter((n) => !n.startsWith('*From RC')), ...(socialNote ? [socialNote] : [])],
       }));
       log.info('listed', { leadId, pid, trimId: trim!.trim.id, photos: uploaded });
     } catch (error) {

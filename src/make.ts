@@ -14,6 +14,10 @@ export interface MakePayload {
   stockNumber: string;
   /** Public URLs of the car photos (see media-store.ts). */
   photos: string[];
+  /** First photo URL alone, for Make steps that take one image (Instagram). */
+  photoUrl: string | null;
+  /** Which channels the dealer chose. Make should post only to these. */
+  channels: { facebook: boolean; instagram: boolean };
 }
 
 export class MakeError extends Error {}
