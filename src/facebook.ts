@@ -43,16 +43,19 @@ export async function pageAccessToken(cfg: FacebookConfig, fetcher: Fetcher = fe
   const key = `${cfg.pageId}:${cfg.token}`;
   const cached = pageTokens.get(key);
   if (cached) return cached;
-  const res = await fetcher(`https://graph.facebook.com/${cfg.apiVersion}/${cfg.pageId}?fields=access_token`, {
+  // me/accounts lists the Pages this token can manage, each with its own Page token. Needs only pages_show_list.
+  const res = await fetcher(`https://graph.facebook.com/${cfg.apiVersion}/me/accounts?fields=id,access_token&limit=100`, {
     headers: { Authorization: `Bearer ${cfg.token}` },
     signal: AbortSignal.timeout(60_000),
   });
-  const data = (await res.json().catch(() => ({}))) as { access_token?: string; error?: { message?: string; code?: number } };
-  if (!res.ok || data.error || !data.access_token) {
+  const data = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string; access_token?: string }>; error?: { message?: string; code?: number } };
+  if (!res.ok || data.error) {
     throw new FacebookError(data.error?.message ?? `Page token lookup failed (HTTP ${res.status})`, data.error?.code);
   }
-  pageTokens.set(key, data.access_token);
-  return data.access_token;
+  const page = (data.data ?? []).find((p) => p.id === cfg.pageId);
+  if (!page?.access_token) throw new FacebookError(`Page ${cfg.pageId} not found in me/accounts for this token`);
+  pageTokens.set(key, page.access_token);
+  return page.access_token;
 }
 
 async function asPage(cfg: FacebookConfig, fetcher: Fetcher): Promise<FacebookConfig> {
