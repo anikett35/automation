@@ -19,7 +19,7 @@ import { log } from './log';
 import { parseMessageReceived, verifySignature, WapkitClient } from './wapkit';
 import { CarAutomation, defaultDeps } from './automation';
 import { RemoteLogin } from './remote-login';
-import { facebookEnabled, postUnpublishedTest } from './facebook';
+import { facebookEnabled, pageAccessToken, postUnpublishedTest } from './facebook';
 
 const MAX_BODY = 1024 * 1024;
 const KEEPALIVE_MS = 4 * 60_000;
@@ -95,11 +95,18 @@ export function createServer(automation: CarAutomation, cfg = loadConfig(), remo
         }
         if (url.pathname === '/admin/facebook-test') {
           if (!facebookEnabled(cfg.facebook)) return send(res, 400, { error: 'FB_PAGE_ID and FB_PAGE_TOKEN are not set' });
+          // Step by step, so a failure says where it happened (no token values are returned).
+          let pageToken: string;
           try {
-            const postId = await postUnpublishedTest(cfg.facebook);
+            pageToken = await pageAccessToken(cfg.facebook);
+          } catch (error) {
+            return send(res, 502, { ok: false, step: 'page-token', error: error instanceof Error ? error.message : String(error) });
+          }
+          try {
+            const postId = await postUnpublishedTest({ ...cfg.facebook, token: pageToken });
             return send(res, 200, { ok: true, postId, note: 'Unpublished test post created. Delete it on the Page after checking.' });
           } catch (error) {
-            return send(res, 502, { ok: false, error: error instanceof Error ? error.message : String(error) });
+            return send(res, 502, { ok: false, step: 'post', error: error instanceof Error ? error.message : String(error) });
           }
         }
         if (url.pathname === '/admin/run') {
