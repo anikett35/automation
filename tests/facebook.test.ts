@@ -2,16 +2,18 @@ import { describe, expect, it } from 'vitest';
 import { carCaption, facebookEnabled, FacebookError, postCarToPage, postUnpublishedTest, uploadUnpublishedPhoto } from '../src/facebook';
 
 const CFG = { pageId: '2123130504643292', token: 'PAGE_TOKEN_TEST', apiVersion: 'v27.0' };
+const PAGE_TOKEN = 'PAGE_TOKEN_DERIVED';
 const PHOTO = { bytes: new Uint8Array([1, 2, 3]), mimeType: 'image/jpeg', name: 'W1-1.jpg' };
 
 /** Fake Graph API: records each call, answers with ids (or an error). */
 function fakeGraph(answer: (url: string, body: FormData | URLSearchParams) => { status?: number; json: unknown }) {
-  const calls: Array<{ url: string; body: FormData | URLSearchParams }> = [];
+  const calls: Array<{ url: string; body: FormData | URLSearchParams | undefined }> = [];
   const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
-    const body = init?.body as FormData | URLSearchParams;
+    const body = init?.body as FormData | URLSearchParams | undefined;
     calls.push({ url, body });
-    const { status = 200, json } = answer(url, body);
+    if (url.includes('?fields=access_token')) return new Response(JSON.stringify({ access_token: PAGE_TOKEN }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    const { status = 200, json } = answer(url, body as FormData | URLSearchParams);
     return new Response(JSON.stringify(json), { status, headers: { 'Content-Type': 'application/json' } });
   }) as unknown as typeof fetch;
   return { fetcher, calls };
@@ -30,24 +32,28 @@ describe('facebook posting', () => {
     const postId = await postCarToPage(CFG, 'Caption text', [PHOTO, { ...PHOTO, name: 'W1-2.jpg' }], fetcher);
 
     expect(postId).toBe('post_1');
-    expect(calls.map((c) => c.url)).toEqual([
+    expect(calls[0].url).toBe('https://graph.facebook.com/v27.0/2123130504643292?fields=access_token');
+    const posts = calls.filter((c) => c.body !== undefined);
+    expect(posts.map((c) => c.url)).toEqual([
       'https://graph.facebook.com/v27.0/2123130504643292/photos',
       'https://graph.facebook.com/v27.0/2123130504643292/photos',
       'https://graph.facebook.com/v27.0/2123130504643292/feed',
     ]);
-    const photoForm = calls[0].body as FormData;
+    const photoForm = posts[0].body as FormData;
     expect(photoForm.get('published')).toBe('false');
-    expect(photoForm.get('access_token')).toBe(CFG.token);
-    const feed = calls[2].body as URLSearchParams;
+    expect(photoForm.get('access_token')).toBe(PAGE_TOKEN);
+    const feed = posts[2].body as URLSearchParams;
     expect(feed.get('message')).toBe('Caption text');
     expect(JSON.parse(feed.get('attached_media[0]') ?? '')).toEqual({ media_fbid: 'photo_1' });
     expect(JSON.parse(feed.get('attached_media[1]') ?? '')).toEqual({ media_fbid: 'photo_2' });
   });
 
-  it('never puts the token in the URL', async () => {
+  it('never puts the system-user token in the URL, and sends the Page token in the body', async () => {
     const { fetcher, calls } = fakeGraph((url) => ({ json: url.endsWith('/photos') ? { id: 'p' } : { id: 'x' } }));
     await postCarToPage(CFG, 'c', [PHOTO], fetcher);
     expect(calls.every((c) => !c.url.includes(CFG.token))).toBe(true);
+    // Only the Page-token lookup (cached after the first test) has no body; every other call is a POST.
+    expect(calls.every((c) => c.body !== undefined || c.url.includes('?fields=access_token'))).toBe(true);
   });
 
   it('turns a Graph API error into a FacebookError with the message', async () => {
@@ -61,7 +67,7 @@ describe('facebook posting', () => {
   it('the test post is unpublished and sends nothing else', async () => {
     const { fetcher, calls } = fakeGraph(() => ({ json: { id: 'test_1' } }));
     expect(await postUnpublishedTest(CFG, fetcher)).toBe('test_1');
-    const body = calls[0].body as URLSearchParams;
+    const body = calls.find((c) => c.body !== undefined)!.body as URLSearchParams;
     expect(body.get('published')).toBe('false');
     expect(body.get('attached_media[0]')).toBeNull();
   });
