@@ -31,6 +31,7 @@ import { carsInBatch, differentCars, identify, modelChoiceOptions, priceLooksWro
 import { carCaption, facebookEnabled, pageConfig, postCarToPage, type FacebookPhoto } from './facebook';
 import { makeEnabled, sendToMake, type MakePayload } from './make';
 import { storePhoto } from './media-store';
+import { publishInstagramPhoto } from './instagram';
 import {
   ASK_ORDER, changeQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
   type Ask, type Choice, type Question,
@@ -91,6 +92,8 @@ export interface Deps {
   facebookPost?(caption: string, photos: FacebookPhoto[]): Promise<void>;
   /** Sends the car to Make.com, which posts it to Facebook. */
   makePost?(payload: MakePayload): Promise<void>;
+  /** Posts one photo to Instagram (see instagram.ts). */
+  instagramPost?(caption: string, imageUrl: string): Promise<void>;
 }
 
 export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
@@ -124,6 +127,7 @@ export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
     now: () => Date.now(),
     async facebookPost(caption, photos) { await postCarToPage(await pageConfig(cfg.facebook), caption, photos); },
     async makePost(payload) { await sendToMake(cfg.make, payload); },
+    async instagramPost(caption, imageUrl) { await publishInstagramPhoto(cfg.facebook, (await pageConfig(cfg.facebook)).token, imageUrl, caption); },
   };
 }
 
@@ -346,6 +350,21 @@ export class CarAutomation {
     if (alive && !this.sessionAlive) log.info('session_restored');
     this.sessionAlive = alive;
     return alive;
+  }
+
+  /** Posts the first car photo to Instagram. Returns a note for the dealer, or null when Instagram is off. */
+  private async postOnInstagram(caption: string, photos: FacebookPhoto[]): Promise<string | null> {
+    if (!this.deps.instagramPost || !facebookEnabled(this.cfg.facebook)) return null;
+    if (photos.length === 0) return '*Instagram:* not posted, no photos.';
+    if (!this.cfg.mediaBaseUrl) return '*Instagram:* not posted, server setting missing.';
+    try {
+      const photo = photos[0];
+      await this.deps.instagramPost(caption, `${this.cfg.mediaBaseUrl}/media/${storePhoto(photo.bytes, photo.mimeType)}`);
+      return '*Instagram:* posted.';
+    } catch (error) {
+      log.error('instagram_post_failed', { error: error instanceof Error ? error.message : String(error) });
+      return '*Instagram:* not posted this time. The website listing is done.';
+    }
   }
 
   /** Posts the car to the Facebook Page. Returns a note for the dealer, or null when Facebook is off. */
@@ -688,14 +707,16 @@ export class CarAutomation {
 
       await this.persistCookie(session);
       const link = listingUrl(this.cfg.dealersip.siteUrl, details.make, trim!.trim.name, pid);
-      const fbNote = await this.postOnFacebook(carCaption({
+      const socialCaption = carCaption({
         trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
         color: details.exteriorColor, rc: details.registration, link,
-      }), fbPhotos, link, stockNumber);
+      });
+      const fbNote = await this.postOnFacebook(socialCaption, fbPhotos, link, stockNumber);
+      const igNote = await this.postOnInstagram(socialCaption, fbPhotos);
       await this.deps.reply(sender, replies.listed({
         trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
         color: details.exteriorColor, rc: details.registration, pid, uploaded, photos: photoIds.length, link,
-        notes: [...notes.filter((n) => !n.startsWith('*From RC')), ...(fbNote ? [fbNote] : [])],
+        notes: [...notes.filter((n) => !n.startsWith('*From RC')), ...(fbNote ? [fbNote] : []), ...(igNote ? [igNote] : [])],
       }));
       log.info('listed', { leadId, pid, trimId: trim!.trim.id, photos: uploaded });
     } catch (error) {

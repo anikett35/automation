@@ -20,8 +20,9 @@ import { parseMessageReceived, verifySignature, WapkitClient } from './wapkit';
 import { CarAutomation, defaultDeps } from './automation';
 import { RemoteLogin } from './remote-login';
 import { facebookEnabled, pageAccessToken, postUnpublishedTest } from './facebook';
+import { publishInstagramPhoto } from './instagram';
 import { privacyPage, termsPage } from './legal-pages';
-import { getPhoto } from './media-store';
+import { getPhoto, storePhoto } from './media-store';
 
 const MAX_BODY = 1024 * 1024;
 const KEEPALIVE_MS = 4 * 60_000;
@@ -122,6 +123,28 @@ export function createServer(automation: CarAutomation, cfg = loadConfig(), remo
             return send(res, 200, { ok: true, postId, note: 'Unpublished test post created. Delete it on the Page after checking.' });
           } catch (error) {
             return send(res, 502, { ok: false, step: 'post', error: error instanceof Error ? error.message : String(error) });
+          }
+        }
+        if (url.pathname === '/admin/media-upload') {
+          // Test photos only: stores one image and returns its public URL (Instagram needs a public URL).
+          const chunks: Buffer[] = [];
+          let size = 0;
+          for await (const c of req) { size += (c as Buffer).length; if (size > 8 * 1024 * 1024) return send(res, 413, { error: 'too large' }); chunks.push(c as Buffer); }
+          const mime = String(req.headers['content-type'] ?? 'image/jpeg');
+          if (!mime.startsWith('image/')) return send(res, 400, { error: 'send an image Content-Type' });
+          const id = storePhoto(Buffer.concat(chunks), mime);
+          return send(res, 200, { url: `${cfg.mediaBaseUrl}/media/${id}` });
+        }
+        if (url.pathname === '/admin/instagram-test') {
+          if (!facebookEnabled(cfg.facebook)) return send(res, 400, { error: 'FB_PAGE_ID and FB_PAGE_TOKEN are not set' });
+          const body = JSON.parse((await readBody(req)) || '{}') as { imageUrl?: string; caption?: string };
+          if (!body.imageUrl) return send(res, 400, { error: 'JSON body { "imageUrl": "https://...jpg (4:5 to 1.91:1)" } required' });
+          try {
+            const pageToken = await pageAccessToken(cfg.facebook);
+            const mediaId = await publishInstagramPhoto(cfg.facebook, pageToken, body.imageUrl, body.caption ?? 'Test from the car bot - delete me');
+            return send(res, 200, { ok: true, mediaId });
+          } catch (error) {
+            return send(res, 502, { ok: false, error: error instanceof Error ? error.message : String(error) });
           }
         }
         if (url.pathname === '/admin/run') {
