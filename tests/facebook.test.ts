@@ -130,15 +130,15 @@ describe('photo store and Make sender', () => {
     const { sendToMake } = await import('../src/make');
     const seen: Array<{ url: string; init: RequestInit }> = [];
     const fetcher = (async (url: string, init: RequestInit) => { seen.push({ url, init }); return new Response('Accepted', { status: 200 }); }) as unknown as typeof fetch;
-    await sendToMake({ webhookUrl: 'https://hook.example/abc', apiKey: 'KEY1' }, { caption: 'c', link: 'l', stockNumber: 'W1', photos: ['https://x/media/1'], photoUrl: 'https://x/media/1', channels: { facebook: true, instagram: true } }, fetcher);
+    await sendToMake({ webhookUrl: 'https://hook.example/abc', webhookUrlInstagram: '', apiKey: 'KEY1' }, { caption: 'c', link: 'l', stockNumber: 'W1', photos: ['https://x/media/1'], photoUrl: 'https://x/media/1', channels: { facebook: true, instagram: false } }, fetcher);
     expect(seen[0].url).toBe('https://hook.example/abc');
     expect((seen[0].init.headers as Record<string, string>)['x-make-apikey']).toBe('KEY1');
-    expect(JSON.parse(seen[0].init.body as string)).toEqual({ caption: 'c', link: 'l', stockNumber: 'W1', photos: ['https://x/media/1'], photoUrl: 'https://x/media/1', channels: { facebook: true, instagram: true } });
+    expect(JSON.parse(seen[0].init.body as string)).toEqual({ caption: 'c', link: 'l', stockNumber: 'W1', photos: ['https://x/media/1'], photoUrl: 'https://x/media/1', channels: { facebook: true, instagram: false } });
   });
 
   it('reports a failed Make webhook', async () => {
     const { sendToMake, MakeError } = await import('../src/make');
     const fetcher = (async () => new Response('bad key', { status: 401 })) as unknown as typeof fetch;
-    await expect(sendToMake({ webhookUrl: 'https://hook.example/abc', apiKey: 'x' }, { caption: '', link: null, stockNumber: '', photos: [], photoUrl: null, channels: { facebook: false, instagram: false } }, fetcher)).rejects.toBeInstanceOf(MakeError);
+    await expect(sendToMake({ webhookUrl: 'https://hook.example/abc', webhookUrlInstagram: '', apiKey: 'x' }, { caption: '', link: null, stockNumber: '', photos: [], photoUrl: null, channels: { facebook: true, instagram: false } }, fetcher)).rejects.toBeInstanceOf(MakeError);
   });
 });

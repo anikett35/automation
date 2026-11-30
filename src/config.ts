@@ -48,7 +48,7 @@ export interface Config {
   visionModel: string;
   facebook: { pageId: string; token: string; apiVersion: string };
   /** Make.com webhook for posting to Facebook (MAKE_WEBHOOK_URL, MAKE_API_KEY). Empty = off. */
-  make: { webhookUrl: string; apiKey: string };
+  make: { webhookUrl: string; webhookUrlInstagram: string; apiKey: string };
   /** Public base URL of this service, used for photo links sent to Make (MEDIA_BASE_URL). */
   mediaBaseUrl: string;
   maxPhotos: number;
@@ -130,7 +130,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     },
     visionModel: env.VISION_MODEL ?? '',
     facebook: { pageId: (env.FB_PAGE_ID ?? '').trim(), token: (env.FB_PAGE_TOKEN ?? '').trim(), apiVersion: (env.FB_API_VERSION || 'v27.0').trim() },
-    make: { webhookUrl: (env.MAKE_WEBHOOK_URL ?? '').trim(), apiKey: (env.MAKE_API_KEY ?? '').trim() },
+    make: { webhookUrl: (env.MAKE_WEBHOOK_URL ?? '').trim(), webhookUrlInstagram: (env.MAKE_WEBHOOK_URL_INSTAGRAM ?? '').trim(), apiKey: (env.MAKE_API_KEY ?? '').trim() },
     mediaBaseUrl: (env.MEDIA_BASE_URL ?? '').trim().replace(/\/+$/, ''),
     maxPhotos: Math.min(int(env.MAX_PHOTOS, 10), 20),
     alertTo: normalizePhone(env.ALERT_TO),

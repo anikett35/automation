@@ -2,8 +2,10 @@
 // (official Facebook connection inside Make). The webhook is protected by an API key header.
 
 export interface MakeConfig {
-  /** Make custom webhook URL. Empty = off. */
+  /** Make webhook of the Facebook scenario (posts only to Facebook). Empty = off. */
   webhookUrl: string;
+  /** Make webhook of the Instagram scenario (posts only to Instagram). Empty = Instagram off. */
+  webhookUrlInstagram: string;
   /** Sent as the x-make-apikey header (the key set on the webhook in Make). */
   apiKey: string;
 }
@@ -23,15 +25,22 @@ export interface MakePayload {
 export class MakeError extends Error {}
 
 export function makeEnabled(cfg: MakeConfig): boolean {
-  return !!cfg.webhookUrl;
+  return !!cfg.webhookUrl || !!cfg.webhookUrlInstagram;
 }
 
+/** One request per chosen channel: each Make scenario posts to exactly one platform. */
 export async function sendToMake(cfg: MakeConfig, payload: MakePayload, fetcher: typeof fetch = fetch): Promise<void> {
-  const res = await fetcher(cfg.webhookUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-make-apikey': cfg.apiKey },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!res.ok) throw new MakeError(`Make webhook HTTP ${res.status}`);
+  const targets: string[] = [];
+  if (payload.channels.facebook && cfg.webhookUrl) targets.push(cfg.webhookUrl);
+  if (payload.channels.instagram && cfg.webhookUrlInstagram) targets.push(cfg.webhookUrlInstagram);
+  if (targets.length === 0) throw new MakeError('No Make webhook set for the chosen channel');
+  for (const url of targets) {
+    const res = await fetcher(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-make-apikey': cfg.apiKey },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) throw new MakeError(`Make webhook HTTP ${res.status}`);
+  }
 }
