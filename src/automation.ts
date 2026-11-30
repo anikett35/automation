@@ -28,7 +28,7 @@ import { matchTrim, parseTrimOptions, tokens } from './dealersip/trims';
 import { readCarMessages, type VisionImage, type VisionResult } from './dealersip/vision';
 import * as replies from './replies';
 import { carsInBatch, differentCars, identify, modelChoiceOptions, priceLooksWrong } from './conflicts';
-import { carCaption, facebookEnabled, postCarToPage, type FacebookPhoto } from './facebook';
+import { carCaption, facebookEnabled, pageConfig, postCarToPage, type FacebookPhoto } from './facebook';
 import {
   ASK_ORDER, changeQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
   type Ask, type Choice, type Question,
@@ -118,7 +118,7 @@ export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
         t.name ? { name: t.name, language: t.language, params: [link ?? 'npm run session:capture'] } : undefined);
     },
     now: () => Date.now(),
-    async facebookPost(caption, photos) { await postCarToPage(cfg.facebook, caption, photos); },
+    async facebookPost(caption, photos) { await postCarToPage(await pageConfig(cfg.facebook), caption, photos); },
   };
 }
 

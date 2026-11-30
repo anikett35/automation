@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { carCaption, facebookEnabled, FacebookError, pageAccessToken, postCarToPage, postUnpublishedTest, uploadUnpublishedPhoto } from '../src/facebook';
+import { carCaption, facebookEnabled, FacebookError, pageAccessToken, pageConfig, postCarToPage, postUnpublishedTest, uploadUnpublishedPhoto } from '../src/facebook';
+
+const PAGE = { pageId: '2123130504643292', token: 'PAGE_TOKEN_DERIVED', apiVersion: 'v27.0' };
 
 const CFG = { pageId: '2123130504643292', token: 'PAGE_TOKEN_TEST', apiVersion: 'v27.0' };
 const PAGE_TOKEN = 'PAGE_TOKEN_DERIVED';
@@ -29,11 +31,10 @@ describe('facebook posting', () => {
   it('uploads each photo unpublished, then one post that attaches all of them', async () => {
     let n = 0;
     const { fetcher, calls } = fakeGraph((url) => ({ json: url.endsWith('/photos') ? { id: `photo_${++n}` } : { id: 'post_1' } }));
-    const postId = await postCarToPage(CFG, 'Caption text', [PHOTO, { ...PHOTO, name: 'W1-2.jpg' }], fetcher);
+    const postId = await postCarToPage(PAGE, 'Caption text', [PHOTO, { ...PHOTO, name: 'W1-2.jpg' }], fetcher);
 
     expect(postId).toBe('post_1');
-    expect(calls[0].url).toBe('https://graph.facebook.com/v27.0/me/accounts?fields=id,access_token&limit=100');
-    const posts = calls.filter((c) => c.body !== undefined);
+    const posts = calls;
     expect(posts.map((c) => c.url)).toEqual([
       'https://graph.facebook.com/v27.0/2123130504643292/photos',
       'https://graph.facebook.com/v27.0/2123130504643292/photos',
@@ -50,18 +51,24 @@ describe('facebook posting', () => {
 
   it('never puts the system-user token in the URL, and sends the Page token in the body', async () => {
     const { fetcher, calls } = fakeGraph((url) => ({ json: url.endsWith('/photos') ? { id: 'p' } : { id: 'x' } }));
-    await postCarToPage(CFG, 'c', [PHOTO], fetcher);
-    expect(calls.every((c) => !c.url.includes(CFG.token))).toBe(true);
-    // Only the Page-token lookup (cached after the first test) has no body; every other call is a POST.
-    expect(calls.every((c) => c.body !== undefined || c.url.includes('/me/accounts'))).toBe(true);
+    await postCarToPage(PAGE, 'c', [PHOTO], fetcher);
+    expect(calls.every((c) => !c.url.includes(PAGE.token))).toBe(true);
+    expect(calls.every((c) => c.body !== undefined)).toBe(true);
   });
 
   it('turns a Graph API error into a FacebookError with the message', async () => {
     const { fetcher } = fakeGraph(() => ({ status: 400, json: { error: { message: 'Invalid OAuth access token.', code: 190 } } }));
-    const err = await uploadUnpublishedPhoto(CFG, PHOTO, fetcher).catch((e: unknown) => e);
+    const err = await uploadUnpublishedPhoto(PAGE, PHOTO, fetcher).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(FacebookError);
     expect((err as FacebookError).message).toBe('Invalid OAuth access token.');
     expect((err as FacebookError).code).toBe(190);
+  });
+
+  it('pageConfig swaps in the Page token from me/accounts', async () => {
+    const { fetcher, calls } = fakeGraph(() => ({ json: {} }));
+    const page = await pageConfig({ ...CFG, token: 'SYSTEM_USER_OTHER' }, fetcher);
+    expect(page.token).toBe(PAGE_TOKEN);
+    expect(calls[0].url).toBe('https://graph.facebook.com/v27.0/me/accounts?fields=id,access_token&limit=100');
   });
 
   it('fails clearly when the token does not manage the Page', async () => {
@@ -72,8 +79,8 @@ describe('facebook posting', () => {
 
   it('the test post is unpublished and sends nothing else', async () => {
     const { fetcher, calls } = fakeGraph(() => ({ json: { id: 'test_1' } }));
-    expect(await postUnpublishedTest(CFG, fetcher)).toBe('test_1');
-    const body = calls.find((c) => c.body !== undefined)!.body as URLSearchParams;
+    expect(await postUnpublishedTest(PAGE, fetcher)).toBe('test_1');
+    const body = calls[0].body as URLSearchParams;
     expect(body.get('published')).toBe('false');
     expect(body.get('attached_media[0]')).toBeNull();
   });

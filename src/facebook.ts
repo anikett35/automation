@@ -58,7 +58,8 @@ export async function pageAccessToken(cfg: FacebookConfig, fetcher: Fetcher = fe
   return page.access_token;
 }
 
-async function asPage(cfg: FacebookConfig, fetcher: Fetcher): Promise<FacebookConfig> {
+/** The config with the Page token in place of the system-user token. Call once, then pass it to the post functions. */
+export async function pageConfig(cfg: FacebookConfig, fetcher: Fetcher = fetch): Promise<FacebookConfig> {
   return { ...cfg, token: await pageAccessToken(cfg, fetcher) };
 }
 
@@ -87,8 +88,8 @@ export async function uploadUnpublishedPhoto(cfg: FacebookConfig, photo: Faceboo
 }
 
 /** One Page post with the photos attached. Returns the post id. */
-export async function postCarToPage(cfgIn: FacebookConfig, caption: string, photos: FacebookPhoto[], fetcher: Fetcher = fetch): Promise<string> {
-  const cfg = await asPage(cfgIn, fetcher);
+/** `cfg.token` must be the Page token (see pageConfig). */
+export async function postCarToPage(cfg: FacebookConfig, caption: string, photos: FacebookPhoto[], fetcher: Fetcher = fetch): Promise<string> {
   const mediaIds: string[] = [];
   for (const photo of photos) mediaIds.push(await uploadUnpublishedPhoto(cfg, photo, fetcher));
   const params = new URLSearchParams();
@@ -101,8 +102,8 @@ export async function postCarToPage(cfgIn: FacebookConfig, caption: string, phot
 }
 
 /** A text post that is NOT published: proves the token and permissions work, without going live. */
-export async function postUnpublishedTest(cfgIn: FacebookConfig, fetcher: Fetcher = fetch): Promise<string> {
-  const cfg = await asPage(cfgIn, fetcher);
+/** `cfg.token` must be the Page token (see pageConfig). */
+export async function postUnpublishedTest(cfg: FacebookConfig, fetcher: Fetcher = fetch): Promise<string> {
   const params = new URLSearchParams();
   params.set('message', 'Test from the car bot (unpublished, safe to delete).');
   params.set('published', 'false');
