@@ -783,15 +783,12 @@ describe('conversation answers', () => {
     expect(interpretAnswer(ask('vin'), 'MA3EWB22SGJ236452')).toMatchObject({ details: { vin: 'MA3EWB22SGJ236452' } });
     expect(interpretAnswer(ask('vin'), 'mh 08 an 5571')).toMatchObject({ details: { registration: 'MH08AN5571' } });
     const confirm = { field: 'confirm' as const, choices: [
-      { id: 'car_web', title: 'Website only' }, { id: 'car_fb', title: 'Website + Facebook' }, { id: 'car_ig', title: 'Website + Instagram' },
-      { id: 'car_all', title: 'All' }, { id: 'car_cancel', title: 'Cancel' },
+      { id: 'car_web', title: 'Website only' }, { id: 'car_all', title: 'Website + Facebook + Instagram' }, { id: 'car_cancel', title: 'Cancel' },
     ] };
     expect(interpretAnswer(confirm, 'haan')).toMatchObject({ action: 'post' });
     expect(interpretAnswer(confirm, '1')).toMatchObject({ action: 'post', channels: { facebook: false, instagram: false } });
-    expect(interpretAnswer(confirm, '2')).toMatchObject({ action: 'post', channels: { facebook: true, instagram: false } });
-    expect(interpretAnswer(confirm, '3')).toMatchObject({ action: 'post', channels: { facebook: false, instagram: true } });
-    expect(interpretAnswer(confirm, '4')).toMatchObject({ action: 'post', channels: { facebook: true, instagram: true } });
-    expect(interpretAnswer(confirm, '5')).toMatchObject({ action: 'cancel' });
+    expect(interpretAnswer(confirm, '2')).toMatchObject({ action: 'post', channels: { facebook: true, instagram: true } });
+    expect(interpretAnswer(confirm, '3')).toMatchObject({ action: 'cancel' });
     expect(interpretAnswer(confirm, 'change')).toMatchObject({ action: 'change' });
     expect(interpretAnswer(confirm, '[Button Clicked: car_cancel | Cancel]')).toMatchObject({ action: 'cancel' });
   });
@@ -870,10 +867,10 @@ describe('conversation flow', () => {
     expect(last().text).toContain('*Price:* Rs 4,50,000');
     expect(last().text).toContain('*Kilometres:* 66,000 km');
     expect(last().text).toContain('*Interior:* Beige');
-    expect(last().choices).toEqual(['car_web', 'car_fb', 'car_ig', 'car_all', 'car_cancel']);
+    expect(last().choices).toEqual(['car_web', 'car_all', 'car_cancel']);
     expect(created).toHaveLength(0); // nothing posted before the dealer says so
 
-    await say(a, 'f6', '4');
+    await say(a, 'f6', '2');
     expect(created).toHaveLength(1);
     expect(created[0]).toMatchObject({ trimId: 854, details: { price: 450000, kilometers: 66000, interiorColor: 'Beige', vin: 'MA3ERLF1S00424242' } });
     expect(last().text).toContain('*Car listed on the website*');

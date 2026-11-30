@@ -228,9 +228,7 @@ export function confirmQuestion(): Question {
   return {
     ask: { field: 'confirm', choices: [
       { id: 'car_web', title: 'Website only' },
-      { id: 'car_fb', title: 'Website + Facebook' },
-      { id: 'car_ig', title: 'Website + Instagram' },
-      { id: 'car_all', title: 'All (Website + Facebook + Instagram)' },
+      { id: 'car_all', title: 'Website + Facebook + Instagram' },
       { id: 'car_cancel', title: 'Cancel' },
     ] },
     text: '*Where do you want to post this car?*',
