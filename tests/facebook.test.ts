@@ -115,3 +115,30 @@ describe('public legal pages', () => {
     expect(termsPage(legalInfo({ LEGAL_CONTACT_EMAIL: 'x@example.com' }))).toContain('x@example.com');
   });
 });
+
+describe('photo store and Make sender', () => {
+  it('stores a photo under a random id, serves it until it expires, and caps the count', async () => {
+    const { storePhoto, getPhoto } = await import('../src/media-store');
+    const id = storePhoto(new Uint8Array([9, 9]), 'image/jpeg', 1000);
+    expect(id.length).toBeGreaterThanOrEqual(20);
+    expect(getPhoto(id, 1000)?.mimeType).toBe('image/jpeg');
+    expect(getPhoto(id, 1000 + 7 * 60 * 60 * 1000)).toBeNull();
+    expect(getPhoto('no-such-id', 1000)).toBeNull();
+  });
+
+  it('posts the car to the Make webhook with the API key header and the photo links', async () => {
+    const { sendToMake } = await import('../src/make');
+    const seen: Array<{ url: string; init: RequestInit }> = [];
+    const fetcher = (async (url: string, init: RequestInit) => { seen.push({ url, init }); return new Response('Accepted', { status: 200 }); }) as unknown as typeof fetch;
+    await sendToMake({ webhookUrl: 'https://hook.example/abc', apiKey: 'KEY1' }, { caption: 'c', link: 'l', stockNumber: 'W1', photos: ['https://x/media/1'] }, fetcher);
+    expect(seen[0].url).toBe('https://hook.example/abc');
+    expect((seen[0].init.headers as Record<string, string>)['x-make-apikey']).toBe('KEY1');
+    expect(JSON.parse(seen[0].init.body as string)).toEqual({ caption: 'c', link: 'l', stockNumber: 'W1', photos: ['https://x/media/1'] });
+  });
+
+  it('reports a failed Make webhook', async () => {
+    const { sendToMake, MakeError } = await import('../src/make');
+    const fetcher = (async () => new Response('bad key', { status: 401 })) as unknown as typeof fetch;
+    await expect(sendToMake({ webhookUrl: 'https://hook.example/abc', apiKey: 'x' }, { caption: '', link: null, stockNumber: '', photos: [] }, fetcher)).rejects.toBeInstanceOf(MakeError);
+  });
+});

@@ -21,6 +21,7 @@ import { CarAutomation, defaultDeps } from './automation';
 import { RemoteLogin } from './remote-login';
 import { facebookEnabled, pageAccessToken, postUnpublishedTest } from './facebook';
 import { privacyPage, termsPage } from './legal-pages';
+import { getPhoto } from './media-store';
 
 const MAX_BODY = 1024 * 1024;
 const KEEPALIVE_MS = 4 * 60_000;
@@ -60,6 +61,13 @@ export function createServer(automation: CarAutomation, cfg = loadConfig(), remo
       if (remoteLogin && url.pathname.startsWith('/login/') && (await remoteLogin.handle(req, res, url.pathname, () => readBody(req)))) return;
 
       // Public pages Meta asks for (Facebook app: privacy policy and terms URLs).
+      // Car photos for Make.com (random, short-lived ids; see media-store.ts).
+      if (req.method === 'GET' && url.pathname.startsWith('/media/')) {
+        const photo = getPhoto(url.pathname.slice('/media/'.length));
+        if (!photo) return send(res, 404, { error: 'not found' });
+        res.writeHead(200, { 'Content-Type': photo.mimeType, 'Cache-Control': 'no-store' });
+        return res.end(Buffer.from(photo.bytes));
+      }
       if (req.method === 'GET' && (url.pathname === '/privacy' || url.pathname === '/terms')) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end(url.pathname === '/privacy' ? privacyPage() : termsPage());

@@ -29,6 +29,8 @@ import { readCarMessages, type VisionImage, type VisionResult } from './dealersi
 import * as replies from './replies';
 import { carsInBatch, differentCars, identify, modelChoiceOptions, priceLooksWrong } from './conflicts';
 import { carCaption, facebookEnabled, pageConfig, postCarToPage, type FacebookPhoto } from './facebook';
+import { makeEnabled, sendToMake, type MakePayload } from './make';
+import { storePhoto } from './media-store';
 import {
   ASK_ORDER, changeQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
   type Ask, type Choice, type Question,
@@ -87,6 +89,8 @@ export interface Deps {
   now(): number;
   /** Posts the car to the Facebook Page (see facebook.ts). Left out in tests. */
   facebookPost?(caption: string, photos: FacebookPhoto[]): Promise<void>;
+  /** Sends the car to Make.com, which posts it to Facebook. */
+  makePost?(payload: MakePayload): Promise<void>;
 }
 
 export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
@@ -119,6 +123,7 @@ export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
     },
     now: () => Date.now(),
     async facebookPost(caption, photos) { await postCarToPage(await pageConfig(cfg.facebook), caption, photos); },
+    async makePost(payload) { await sendToMake(cfg.make, payload); },
   };
 }
 
@@ -344,7 +349,23 @@ export class CarAutomation {
   }
 
   /** Posts the car to the Facebook Page. Returns a note for the dealer, or null when Facebook is off. */
-  private async postOnFacebook(caption: string, photos: FacebookPhoto[]): Promise<string | null> {
+  private async postOnFacebook(caption: string, photos: FacebookPhoto[], link: string | null, stockNumber: string): Promise<string | null> {
+    if (makeEnabled(this.cfg.make)) {
+      if (!this.deps.makePost) return null;
+      if (photos.length === 0) return '*Facebook:* not sent, no photos.';
+      if (!this.cfg.mediaBaseUrl) {
+        log.warn('make_skipped', { reason: 'MEDIA_BASE_URL is not set' });
+        return '*Facebook:* not sent, server setting missing.';
+      }
+      try {
+        const urls = photos.map((p) => `${this.cfg.mediaBaseUrl}/media/${storePhoto(p.bytes, p.mimeType)}`);
+        await this.deps.makePost({ caption, link, stockNumber, photos: urls });
+        return '*Facebook:* sent to Make.';
+      } catch (error) {
+        log.error('make_post_failed', { error: error instanceof Error ? error.message : String(error) });
+        return '*Facebook:* not sent this time. The website listing is done.';
+      }
+    }
     if (!facebookEnabled(this.cfg.facebook) || !this.deps.facebookPost) return null;
     if (photos.length === 0) return '*Facebook:* not posted, no photos.';
     try {
@@ -670,7 +691,7 @@ export class CarAutomation {
       const fbNote = await this.postOnFacebook(carCaption({
         trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
         color: details.exteriorColor, rc: details.registration, link,
-      }), fbPhotos);
+      }), fbPhotos, link, stockNumber);
       await this.deps.reply(sender, replies.listed({
         trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
         color: details.exteriorColor, rc: details.registration, pid, uploaded, photos: photoIds.length, link,
