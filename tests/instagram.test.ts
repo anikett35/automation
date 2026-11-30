@@ -10,7 +10,7 @@ function fakeIg(opts: { status?: string } = {}) {
     const url = String(input);
     calls.push({ url, method: init?.method ?? 'GET', body: init?.body ? String(init.body) : undefined });
     let json: unknown = {};
-    if (url.includes('instagram_business_account')) json = { instagram_business_account: { id: 'IG1' } };
+    if (url.includes('me/accounts')) json = { data: [{ id: CFG.pageId, instagram_business_account: { id: 'IG1' } }] };
     else if (url.endsWith('/IG1/media') && init?.method === 'POST') json = { id: 'C1' };
     else if (url.includes('status_code')) json = { status_code: opts.status ?? 'FINISHED' };
     else if (url.endsWith('/IG1/media_publish')) json = { id: 'M1' };
