@@ -20,6 +20,7 @@ import { parseMessageReceived, verifySignature, WapkitClient } from './wapkit';
 import { CarAutomation, defaultDeps } from './automation';
 import { RemoteLogin } from './remote-login';
 import { facebookEnabled, pageAccessToken, postUnpublishedTest } from './facebook';
+import { privacyPage, termsPage } from './legal-pages';
 
 const MAX_BODY = 1024 * 1024;
 const KEEPALIVE_MS = 4 * 60_000;
@@ -57,6 +58,12 @@ export function createServer(automation: CarAutomation, cfg = loadConfig(), remo
     try {
       // One-tap Dealersip login page (/login/<secret token>...). Nothing typed there is logged.
       if (remoteLogin && url.pathname.startsWith('/login/') && (await remoteLogin.handle(req, res, url.pathname, () => readBody(req)))) return;
+
+      // Public pages Meta asks for (Facebook app: privacy policy and terms URLs).
+      if (req.method === 'GET' && (url.pathname === '/privacy' || url.pathname === '/terms')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(url.pathname === '/privacy' ? privacyPage() : termsPage());
+      }
 
       if (req.method === 'GET' && url.pathname === '/health') {
         const session = await automation.getSession();

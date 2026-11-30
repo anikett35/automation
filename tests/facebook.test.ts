@@ -99,3 +99,19 @@ describe('facebook posting', () => {
     expect(text).not.toContain('*');
   });
 });
+
+describe('public legal pages', () => {
+  it('privacy policy names the business, the contact email, and the Facebook use', async () => {
+    const { privacyPage, legalInfo } = await import('../src/legal-pages');
+    const html = privacyPage(legalInfo({}));
+    expect(html).toContain('Privacy Policy');
+    expect(html).toContain('capitalcarscc@gmail.com');
+    expect(html).toContain('Capital cars');
+    expect(html).toContain('Facebook data');
+  });
+
+  it('terms page is served with the same contact details', async () => {
+    const { termsPage, legalInfo } = await import('../src/legal-pages');
+    expect(termsPage(legalInfo({ LEGAL_CONTACT_EMAIL: 'x@example.com' }))).toContain('x@example.com');
+  });
+});
