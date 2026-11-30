@@ -34,12 +34,14 @@ async function graph(
 
 const igIds = new Map<string, string>();
 
-/** Instagram Business account id linked to the Page. Cached per Page. */
-export async function instagramUserId(cfg: FacebookConfig, pageToken: string, fetcher: Fetcher = fetch): Promise<string> {
+/** Instagram Business account id linked to the Page. Cached per Page. Uses the system-user token (cfg.token). */
+export async function instagramUserId(cfg: FacebookConfig, _pageToken: string, fetcher: Fetcher = fetch): Promise<string> {
   const cached = igIds.get(cfg.pageId);
   if (cached) return cached;
-  const data = await graph(cfg, 'GET', `${cfg.pageId}?fields=instagram_business_account`, pageToken, null, fetcher);
-  const ig = data.instagram_business_account as { id?: string } | undefined;
+  // me/accounts needs only pages_show_list (the Page node's instagram_business_account field needs pages_read_engagement).
+  const data = await graph(cfg, 'GET', 'me/accounts?fields=id,instagram_business_account&limit=100', cfg.token, null, fetcher);
+  const page = ((data.data ?? []) as Array<{ id?: string; instagram_business_account?: { id?: string } }>).find((p) => p.id === cfg.pageId);
+  const ig = page?.instagram_business_account;
   if (!ig?.id) throw new FacebookError(`No Instagram Business account linked to Page ${cfg.pageId}`);
   igIds.set(cfg.pageId, ig.id);
   return ig.id;
