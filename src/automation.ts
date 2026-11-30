@@ -28,6 +28,7 @@ import { matchTrim, parseTrimOptions, tokens } from './dealersip/trims';
 import { readCarMessages, type VisionImage, type VisionResult } from './dealersip/vision';
 import * as replies from './replies';
 import { carsInBatch, differentCars, identify, modelChoiceOptions, priceLooksWrong } from './conflicts';
+import { carCaption, facebookEnabled, postCarToPage, type FacebookPhoto } from './facebook';
 import {
   ASK_ORDER, changeQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
   type Ask, type Choice, type Question,
@@ -84,6 +85,8 @@ export interface Deps {
   /** One-tap login link for the alert (see remote-login.ts); null when not set up. */
   loginLink?(): string | null;
   now(): number;
+  /** Posts the car to the Facebook Page (see facebook.ts). Left out in tests. */
+  facebookPost?(caption: string, photos: FacebookPhoto[]): Promise<void>;
 }
 
 export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
@@ -115,6 +118,7 @@ export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
         t.name ? { name: t.name, language: t.language, params: [link ?? 'npm run session:capture'] } : undefined);
     },
     now: () => Date.now(),
+    async facebookPost(caption, photos) { await postCarToPage(cfg.facebook, caption, photos); },
   };
 }
 
@@ -337,6 +341,19 @@ export class CarAutomation {
     if (alive && !this.sessionAlive) log.info('session_restored');
     this.sessionAlive = alive;
     return alive;
+  }
+
+  /** Posts the car to the Facebook Page. Returns a note for the dealer, or null when Facebook is off. */
+  private async postOnFacebook(caption: string, photos: FacebookPhoto[]): Promise<string | null> {
+    if (!facebookEnabled(this.cfg.facebook) || !this.deps.facebookPost) return null;
+    if (photos.length === 0) return '*Facebook:* not posted, no photos.';
+    try {
+      await this.deps.facebookPost(caption, photos);
+      return '*Facebook:* posted.';
+    } catch (error) {
+      log.error('facebook_post_failed', { error: error instanceof Error ? error.message : String(error) });
+      return '*Facebook:* not posted this time. The website listing is done.';
+    }
   }
 
   /** RC lookup, cached per RC number: each Dealersip lookup can cost a paid credit. */
@@ -633,11 +650,14 @@ export class CarAutomation {
 
       const inMemory = new Map(newPhotos.map((p) => [p.id, p]));
       let uploaded = 0;
+      const fbPhotos: FacebookPhoto[] = [];
       for (const [i, id] of photoIds.entries()) {
         try {
           const photo = inMemory.get(id) ?? { id, ...(await this.deps.download(id)) };
           const ext = /png/i.test(photo.mimeType) ? 'png' : 'jpg';
-          await this.deps.upload(session, pid, photo.bytes, `${stockNumber}-${i + 1}.${ext}`, photo.mimeType);
+          const name = `${stockNumber}-${i + 1}.${ext}`;
+          await this.deps.upload(session, pid, photo.bytes, name, photo.mimeType);
+          fbPhotos.push({ bytes: photo.bytes, mimeType: photo.mimeType, name });
           uploaded++;
         } catch (error) {
           log.warn('photo_upload_failed', { leadId, pid, messageId: id, error });
@@ -647,10 +667,14 @@ export class CarAutomation {
 
       await this.persistCookie(session);
       const link = listingUrl(this.cfg.dealersip.siteUrl, details.make, trim!.trim.name, pid);
+      const fbNote = await this.postOnFacebook(carCaption({
+        trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
+        color: details.exteriorColor, rc: details.registration, link,
+      }), fbPhotos);
       await this.deps.reply(sender, replies.listed({
         trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
         color: details.exteriorColor, rc: details.registration, pid, uploaded, photos: photoIds.length, link,
-        notes: notes.filter((n) => !n.startsWith('*From RC')),
+        notes: [...notes.filter((n) => !n.startsWith('*From RC')), ...(fbNote ? [fbNote] : [])],
       }));
       log.info('listed', { leadId, pid, trimId: trim!.trim.id, photos: uploaded });
     } catch (error) {

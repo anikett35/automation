@@ -5,6 +5,7 @@
 //   POST /admin/dealersip-session   { "cookie": "ASP.NET_SessionId=..." }   (Bearer ADMIN_TOKEN)
 //   POST /admin/run                 post every open batch now               (Bearer ADMIN_TOKEN)
 //   POST /admin/login-link          a one-tap Dealersip login link          (Bearer ADMIN_TOKEN)
+//   POST /admin/facebook-test       one UNPUBLISHED test post on the Facebook Page (Bearer ADMIN_TOKEN)
 //   GET  /login/<token>             the login page itself (see remote-login.ts)
 //
 // Run: npm start   (env: see .env.example)
@@ -18,6 +19,7 @@ import { log } from './log';
 import { parseMessageReceived, verifySignature, WapkitClient } from './wapkit';
 import { CarAutomation, defaultDeps } from './automation';
 import { RemoteLogin } from './remote-login';
+import { facebookEnabled, postUnpublishedTest } from './facebook';
 
 const MAX_BODY = 1024 * 1024;
 const KEEPALIVE_MS = 4 * 60_000;
@@ -90,6 +92,15 @@ export function createServer(automation: CarAutomation, cfg = loadConfig(), remo
         if (url.pathname === '/admin/login-link') {
           if (!remoteLogin) return send(res, 400, { error: 'PUBLIC_URL is not set' });
           return send(res, 200, { url: remoteLogin.createLink() });
+        }
+        if (url.pathname === '/admin/facebook-test') {
+          if (!facebookEnabled(cfg.facebook)) return send(res, 400, { error: 'FB_PAGE_ID and FB_PAGE_TOKEN are not set' });
+          try {
+            const postId = await postUnpublishedTest(cfg.facebook);
+            return send(res, 200, { ok: true, postId, note: 'Unpublished test post created. Delete it on the Page after checking.' });
+          } catch (error) {
+            return send(res, 502, { ok: false, error: error instanceof Error ? error.message : String(error) });
+          }
         }
         if (url.pathname === '/admin/run') {
           const n = await automation.resume();

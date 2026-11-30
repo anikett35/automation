@@ -46,6 +46,7 @@ export interface Config {
   };
   /** Empty = the vision provider's default model. */
   visionModel: string;
+  facebook: { pageId: string; token: string; apiVersion: string };
   maxPhotos: number;
   /** Optional number that gets a WhatsApp alert (with a login link) when the Dealersip login is lost. */
   alertTo: string;
@@ -124,6 +125,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       siteUrl: env.DEALERSIP_SITE_URL ?? '',
     },
     visionModel: env.VISION_MODEL ?? '',
+    facebook: { pageId: (env.FB_PAGE_ID ?? '').trim(), token: (env.FB_PAGE_TOKEN ?? '').trim(), apiVersion: (env.FB_API_VERSION || 'v27.0').trim() },
     maxPhotos: Math.min(int(env.MAX_PHOTOS, 10), 20),
     alertTo: normalizePhone(env.ALERT_TO),
     alertTemplate: { name: env.ALERT_TEMPLATE ?? '', language: env.ALERT_TEMPLATE_LANGUAGE || 'en' },
