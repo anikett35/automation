@@ -63,6 +63,8 @@ export interface PendingCar {
   /** Model the dealer picked from the Dealersip list. */
   trimId?: number;
   trimName?: string;
+  /** Dealer said "no number": post to Facebook / Instagram only, no website listing. */
+  noNumber?: boolean;
 }
 
 interface StoredMessage {
@@ -594,10 +596,13 @@ export class CarAutomation {
       if (trim && trim.score === 100) delete details.variant;
       const title = trim ? [details.year, trim.trim.name].filter(Boolean).join(' ') : carTitle(details);
       // No RC and no VIN, and the dealer said so: post to Facebook / Instagram only (no website listing).
-      const socialOnly = !details.registration && !details.vin && texts.some((t) => isNoNumberWord(t));
+      // Remembered on the pending car: the "no number" text is only in the message that said it.
+      const noNumber = !!held?.noNumber || texts.some((t) => isNoNumberWord(t));
+      const socialOnly = noNumber && !details.registration && !details.vin;
       const missing = missingFields(details, !!trim).filter((f) => !(socialOnly && f === 'vin'));
       const keep = (ask?: Ask): PendingCar => ({
         details, photoMessageIds: photoIds, askedAt: this.deps.now(), ask,
+        ...(noNumber ? { noNumber: true } : {}),
         ...(trim && trim.score === 100 ? { trimId: trim.trim.id, trimName: trim.trim.name } : {}),
       });
 
