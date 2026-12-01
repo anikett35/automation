@@ -369,15 +369,18 @@ export class CarAutomation {
     }
     try {
       const urls = photos.map((p) => `${this.cfg.mediaBaseUrl}/media/${storePhoto(p.bytes, p.mimeType)}`);
-      // Instagram gets a 4:5 copy of the first photo (see instagram-image.ts). Falls back to the original.
-      let photoUrl = urls[0];
-      try {
-        const ig = await toInstagramJpeg(photos[0].bytes);
-        photoUrl = `${this.cfg.mediaBaseUrl}/media/${storePhoto(ig, 'image/jpeg')}`;
-      } catch (error) {
-        log.warn('instagram_resize_failed', { error: error instanceof Error ? error.message : String(error) });
+      // Instagram gets a 4:5 copy of every photo (see instagram-image.ts). Falls back to the original.
+      const igPhotos: string[] = [];
+      for (const [i, p] of photos.entries()) {
+        try {
+          const ig = await toInstagramJpeg(p.bytes);
+          igPhotos.push(`${this.cfg.mediaBaseUrl}/media/${storePhoto(ig, 'image/jpeg')}`);
+        } catch (error) {
+          log.warn('instagram_resize_failed', { photo: i + 1, error: error instanceof Error ? error.message : String(error) });
+          igPhotos.push(urls[i]);
+        }
       }
-      await this.deps.makePost({ caption, link, stockNumber, photos: urls, photoUrl, channels, replyTo });
+      await this.deps.makePost({ caption, link, stockNumber, photos: urls, photoUrl: igPhotos[0], igPhotos, channels, replyTo });
       const where = [channels.facebook ? 'Facebook' : null, channels.instagram ? 'Instagram' : null].filter(Boolean).join(' and ');
       return `*${where}:* sent. Links follow shortly.`;
     } catch (error) {

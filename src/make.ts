@@ -18,6 +18,8 @@ export interface MakePayload {
   photos: string[];
   /** First photo URL alone, for Make steps that take one image (Instagram). */
   photoUrl: string | null;
+  /** Instagram copies (4:5 JPEG) of every photo, for the Instagram carousel. */
+  igPhotos?: string[];
   /** Which channels the dealer chose. Make should post only to these. */
   channels: { facebook: boolean; instagram: boolean };
   /** Opaque id of the dealer chat. Make sends it back with the post links (see /webhooks/make-result). */
