@@ -123,7 +123,6 @@ export function carCaption(c: {
     `Price: ${rupees(c.price)}`,
     `Kilometres: ${c.kilometers.toLocaleString('en-IN')} km`,
     c.color ? `Colour: ${c.color}` : null,
-    c.rc ? `RC: ${c.rc}` : null,
   ].filter(Boolean) as string[];
   if (c.link) lines.push('', `View listing: ${c.link}`);
   return lines.join('\n');

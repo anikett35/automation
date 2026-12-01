@@ -92,11 +92,11 @@ describe('facebook posting', () => {
       'Price: Rs 3,50,000',
       'Kilometres: 5,000 km',
       'Colour: White',
-      'RC: MH43BE9697',
       '',
       'View listing: https://capitalcars.in/x',
     ].join('\n'));
     expect(text).not.toContain('*');
+    expect(text).not.toContain('MH43BE9697');
   });
 });
 
