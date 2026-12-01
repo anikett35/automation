@@ -212,7 +212,7 @@ export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOpt
     case 'interiorColor':
       return { ask: { field, choices: withOther(INTERIOR.map((c) => ({ id: `car_interior_${c.toLowerCase()}`, title: c }))) }, text: '*Interior colour?*' };
     case 'vin':
-      return plain('*Send the RC number or the VIN*\nexample: MH12AB1234\nWith the RC number, model, year and VIN are filled automatically.');
+      return plain('*Send the RC number or the VIN*\nexample: MH12AB1234\nWith the RC number, model, year and VIN are filled automatically.\n\nNo RC or VIN yet? Type *no number* and the car goes to Facebook and Instagram only (not on the website).');
   }
 }
 
