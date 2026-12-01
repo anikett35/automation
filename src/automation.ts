@@ -32,6 +32,7 @@ import { carCaption, facebookEnabled, type FacebookPhoto } from './facebook';
 import { makeEnabled, sendToMake, type MakePayload } from './make';
 import type { Channels } from './conversation';
 import { storePhoto } from './media-store';
+import { toInstagramJpeg } from './instagram-image';
 import {
   ASK_ORDER, changeQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
   type Ask, type Choice, type Question,
@@ -366,7 +367,15 @@ export class CarAutomation {
     }
     try {
       const urls = photos.map((p) => `${this.cfg.mediaBaseUrl}/media/${storePhoto(p.bytes, p.mimeType)}`);
-      await this.deps.makePost({ caption, link, stockNumber, photos: urls, photoUrl: urls[0], channels, replyTo });
+      // Instagram gets a 4:5 copy of the first photo (see instagram-image.ts). Falls back to the original.
+      let photoUrl = urls[0];
+      try {
+        const ig = await toInstagramJpeg(photos[0].bytes);
+        photoUrl = `${this.cfg.mediaBaseUrl}/media/${storePhoto(ig, 'image/jpeg')}`;
+      } catch (error) {
+        log.warn('instagram_resize_failed', { error: error instanceof Error ? error.message : String(error) });
+      }
+      await this.deps.makePost({ caption, link, stockNumber, photos: urls, photoUrl, channels, replyTo });
       const where = [channels.facebook ? 'Facebook' : null, channels.instagram ? 'Instagram' : null].filter(Boolean).join(' and ');
       return `*${where}:* sent. Links follow shortly.`;
     } catch (error) {

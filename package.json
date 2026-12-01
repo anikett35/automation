@@ -22,6 +22,7 @@
     "ioredis": "^5.4.1",
     "openai": "^4.77.0",
     "playwright": "^1.47.2",
+    "sharp": "^0.33.5",
     "tsx": "^4.19.2"
   },
   "devDependencies": {
