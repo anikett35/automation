@@ -703,7 +703,32 @@ export class CarAutomation {
         await this.store.del(keys.pending(botPhoneId, from));
         await this.store.lshift(batchKey, ids.length);
         await this.store.srem(keys.active, senderId(sender));
-        await this.deps.reply(sender, replies.alreadyListed(title, vin));
+        // Already on the website: the website is not posted again, but Facebook / Instagram still get it when chosen.
+        const channels = answer.channels ?? { facebook: false, instagram: false };
+        let socialNote: string | null = null;
+        if (channels.facebook || channels.instagram) {
+          const inMemory = new Map(newPhotos.map((p) => [p.id, p]));
+          const socialPhotos: FacebookPhoto[] = [];
+          for (const id of photoIds) {
+            try {
+              const photo = inMemory.get(id) ?? { id, ...(await this.deps.download(id)) };
+              const ext = /png/i.test(photo.mimeType) ? 'png' : 'jpg';
+              socialPhotos.push({ bytes: photo.bytes, mimeType: photo.mimeType, name: `SOCIAL-${socialPhotos.length + 1}.${ext}` });
+            } catch (error) {
+              log.warn('social_photo_failed', { leadId, messageId: id, error });
+            }
+          }
+          const day = indiaDate(this.deps.now());
+          const stockNumber = `SOCIAL${day.compact}${String(this.deps.now() % 100000).padStart(5, '0')}`;
+          const caption = carCaption({
+            trimName: trim?.trim.name ?? carTitle(details), year: details.year, price: details.price!,
+            kilometers: details.kilometers!, color: details.exteriorColor, rc: details.registration, link: null,
+          });
+          socialNote = await this.postSocial(caption, socialPhotos, null, stockNumber, channels, senderId(sender));
+        }
+        for (const id of ids) await this.store.del(keys.message(id));
+        await this.deps.reply(sender, replies.alreadyListed(title, vin) + (socialNote ? `\n\n${socialNote}` : ''));
+        log.info('already_listed_social', { leadId, social: !!socialNote });
         return;
       }
 

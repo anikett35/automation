@@ -80,7 +80,7 @@ export function listed(r: {
 }
 
 export function alreadyListed(title: string, vin: string): string {
-  return `*Already listed*\n\n${title} (VIN ${vin}) is already on the website.\nIt was not posted again.`;
+  return `*Already listed*\n\n${title} (VIN ${vin}) is already on the website.\nIt was not posted again on the website.`;
 }
 
 export function cancelled(): string {
