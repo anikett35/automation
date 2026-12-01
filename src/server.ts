@@ -94,6 +94,26 @@ export function createServer(automation: CarAutomation, cfg = loadConfig(), remo
         return send(res, 200, { status: result });
       }
 
+      // Make sends the Facebook / Instagram post ids back here; we reply to the dealer with the links.
+      if (req.method === 'POST' && url.pathname === '/webhooks/make-result') {
+        const key = req.headers['x-make-apikey'];
+        const given = typeof key === 'string' ? Buffer.from(key) : Buffer.alloc(0);
+        const expected = Buffer.from(cfg.make.apiKey);
+        if (!cfg.make.apiKey || given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+          return send(res, 401, { error: 'unauthorized' });
+        }
+        const body = JSON.parse((await readBody(req)) || '{}') as {
+          replyTo?: string; facebookPostId?: string; instagramPermalink?: string;
+        };
+        if (!body.replyTo) return send(res, 400, { error: 'replyTo required' });
+        const links = {
+          facebook: body.facebookPostId ? `https://www.facebook.com/${body.facebookPostId}` : undefined,
+          instagram: body.instagramPermalink || undefined,
+        };
+        const sent = await automation.sendSocialLinks(body.replyTo, links);
+        return send(res, 200, { sent });
+      }
+
       if (req.method === 'POST' && url.pathname.startsWith('/admin/')) {
         if (!adminAllowed(req, cfg.adminToken)) return send(res, 401, { error: 'unauthorized' });
         if (url.pathname === '/admin/dealersip-session') {

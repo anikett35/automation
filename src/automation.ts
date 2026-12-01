@@ -134,6 +134,11 @@ export function isCancelWord(text: string): boolean {
   return /^\s*(cancel|stop listing|discard)\s*[.!]*\s*$/i.test(text);
 }
 
+/** Dealer says the car has no RC and no VIN: post to Facebook / Instagram only. */
+export function isNoNumberWord(text: string): boolean {
+  return /^\s*(no (rc|number|vin|no)|without (number|rc|vin)|social only|no number yet)\s*[.!]*\s*$/i.test(text);
+}
+
 /** True when a text is only "key: value" lines (the AI is not needed to read it). */
 function onlyKeyValueLines(text: string): boolean {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -145,11 +150,11 @@ function indiaDate(now: number): { iso: string; compact: string } {
   return { iso, compact: iso.slice(2).replace(/-/g, '') };
 }
 
-function senderId(s: Sender): string {
+export function senderId(s: Sender): string {
   return `${s.botPhoneId}|${s.from}|${s.leadId}`;
 }
 
-function parseSender(id: string): Sender | null {
+export function parseSender(id: string): Sender | null {
   const [botPhoneId, from, leadId] = id.split('|');
   return botPhoneId && from && leadId ? { botPhoneId, from, leadId } : null;
 }
@@ -351,7 +356,7 @@ export class CarAutomation {
    * Posts the car to the channels the dealer chose (Facebook / Instagram) through Make.com.
    * Returns a note for the dealer, or null when nothing is posted.
    */
-  private async postSocial(caption: string, photos: FacebookPhoto[], link: string | null, stockNumber: string, channels: Channels): Promise<string | null> {
+  private async postSocial(caption: string, photos: FacebookPhoto[], link: string | null, stockNumber: string, channels: Channels, replyTo: string): Promise<string | null> {
     if (!channels.facebook && !channels.instagram) return null;
     if (!makeEnabled(this.cfg.make) || !this.deps.makePost) return '*Facebook / Instagram:* not sent, Make is not set up.';
     if (photos.length === 0) return '*Facebook / Instagram:* not sent, no photos.';
@@ -361,13 +366,27 @@ export class CarAutomation {
     }
     try {
       const urls = photos.map((p) => `${this.cfg.mediaBaseUrl}/media/${storePhoto(p.bytes, p.mimeType)}`);
-      await this.deps.makePost({ caption, link, stockNumber, photos: urls, photoUrl: urls[0], channels });
+      await this.deps.makePost({ caption, link, stockNumber, photos: urls, photoUrl: urls[0], channels, replyTo });
       const where = [channels.facebook ? 'Facebook' : null, channels.instagram ? 'Instagram' : null].filter(Boolean).join(' and ');
-      return `*${where}:* sent.`;
+      return `*${where}:* sent. Links follow shortly.`;
     } catch (error) {
       log.error('make_post_failed', { error: error instanceof Error ? error.message : String(error) });
       return '*Facebook / Instagram:* not sent this time. The website listing is done.';
     }
+  }
+
+  /** Sends the Facebook / Instagram post links back to the dealer (called from /webhooks/make-result). */
+  async sendSocialLinks(replyTo: string, links: { facebook?: string; instagram?: string }): Promise<boolean> {
+    const sender = parseSender(replyTo);
+    if (!sender) return false;
+    const lines = [
+      links.facebook ? `*Facebook:* ${links.facebook}` : null,
+      links.instagram ? `*Instagram:* ${links.instagram}` : null,
+    ].filter(Boolean) as string[];
+    if (lines.length === 0) return false;
+    await this.deps.reply(sender, `*Posted links*\n${lines.join('\n')}`);
+    log.info('social_links_sent', { leadId: sender.leadId, facebook: !!links.facebook, instagram: !!links.instagram });
+    return true;
   }
 
   /** RC lookup, cached per RC number: each Dealersip lookup can cost a paid credit. */
@@ -565,7 +584,9 @@ export class CarAutomation {
       }
       if (trim && trim.score === 100) delete details.variant;
       const title = trim ? [details.year, trim.trim.name].filter(Boolean).join(' ') : carTitle(details);
-      const missing = missingFields(details, !!trim);
+      // No RC and no VIN, and the dealer said so: post to Facebook / Instagram only (no website listing).
+      const socialOnly = !details.registration && !details.vin && texts.some((t) => isNoNumberWord(t));
+      const missing = missingFields(details, !!trim).filter((f) => !(socialOnly && f === 'vin'));
       const keep = (ask?: Ask): PendingCar => ({
         details, photoMessageIds: photoIds, askedAt: this.deps.now(), ask,
         ...(trim && trim.score === 100 ? { trimId: trim.trim.id, trimName: trim.trim.name } : {}),
@@ -632,6 +653,34 @@ export class CarAutomation {
         return;
       }
 
+      if (socialOnly) {
+        await this.store.del(keys.pending(botPhoneId, from));
+        await this.store.lshift(batchKey, ids.length);
+        if ((await this.store.lrange(batchKey)).length === 0) await this.store.srem(keys.active, senderId(sender));
+        const inMemory = new Map(newPhotos.map((p) => [p.id, p]));
+        const socialPhotos: FacebookPhoto[] = [];
+        for (const id of photoIds) {
+          try {
+            const photo = inMemory.get(id) ?? { id, ...(await this.deps.download(id)) };
+            const ext = /png/i.test(photo.mimeType) ? 'png' : 'jpg';
+            socialPhotos.push({ bytes: photo.bytes, mimeType: photo.mimeType, name: `NONUM-${socialPhotos.length + 1}.${ext}` });
+          } catch (error) {
+            log.warn('social_photo_failed', { leadId, messageId: id, error });
+          }
+        }
+        for (const id of ids) await this.store.del(keys.message(id));
+        const day = indiaDate(this.deps.now());
+        const stockNumber = `NONUM${day.compact}${String(this.deps.now() % 100000).padStart(5, '0')}`;
+        const caption = carCaption({
+          trimName: trim?.trim.name ?? carTitle(details), year: details.year, price: details.price!,
+          kilometers: details.kilometers!, color: details.exteriorColor, link: null,
+        });
+        const socialNote = await this.postSocial(caption, socialPhotos, null, stockNumber, answer.channels ?? { facebook: true, instagram: true }, senderId(sender));
+        await this.deps.reply(sender, `*${title}*\n*Not listed on the website* (no RC or VIN).\n${socialNote ?? ''}`);
+        log.info('social_only_posted', { leadId, photos: socialPhotos.length });
+        return;
+      }
+
       const vin = details.vin!.toUpperCase();
       if (await this.store.sismember(keys.vins, vin)) {
         await this.store.del(keys.pending(botPhoneId, from));
@@ -687,7 +736,7 @@ export class CarAutomation {
         color: details.exteriorColor, rc: details.registration, link,
       });
       const channels = answer.channels ?? { facebook: true, instagram: true };
-      const socialNote = await this.postSocial(socialCaption, fbPhotos, link, stockNumber, channels);
+      const socialNote = await this.postSocial(socialCaption, fbPhotos, link, stockNumber, channels, senderId(sender));
       await this.deps.reply(sender, replies.listed({
         trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
         color: details.exteriorColor, rc: details.registration, pid, uploaded, photos: photoIds.length, link,

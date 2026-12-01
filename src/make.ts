@@ -20,6 +20,8 @@ export interface MakePayload {
   photoUrl: string | null;
   /** Which channels the dealer chose. Make should post only to these. */
   channels: { facebook: boolean; instagram: boolean };
+  /** Opaque id of the dealer chat. Make sends it back with the post links (see /webhooks/make-result). */
+  replyTo: string;
 }
 
 export class MakeError extends Error {}
