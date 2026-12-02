@@ -125,5 +125,17 @@ export function carCaption(c: {
     c.color ? `Colour: ${c.color}` : null,
   ].filter(Boolean) as string[];
   if (c.link) lines.push('', `View listing: ${c.link}`);
+  lines.push('', SOCIAL_HASHTAGS.map((t) => `#${t}`).join(' '));
   return lines.join('\n');
 }
+
+/**
+ * Hashtags for Facebook and Instagram captions (not WhatsApp). Instagram allows at most 30 per post.
+ */
+export const SOCIAL_HASHTAGS: string[] = [
+  'hatchback', 'sedan', 'suv', 'luxurycars', 'preownedcars', 'usedcars', 'firstownercars', 'carforsale',
+  'buyusedcar', 'secondhandcarsnagpur', 'sellyourcar', 'bestcardeals', 'affordablecar', 'budgetcars',
+  'dreamcar', 'carbuyer', 'carseller', 'bestprice', 'usedcarsnagpur', 'usedcarsforsale', 'usedcarloan',
+  'preownedcarsnagpur', 'certifiedusedcars', 'usedcardealernagpur', 'localusedcardealer',
+  'preownedcarsshowroom', 'carwale', 'cardealer', 'capitalcarsnagpur', 'nagpurcars',
+];

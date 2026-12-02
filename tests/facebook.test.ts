@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { carCaption, facebookEnabled, FacebookError, pageAccessToken, pageConfig, postCarToPage, postUnpublishedTest, uploadUnpublishedPhoto } from '../src/facebook';
+import { carCaption, facebookEnabled, FacebookError, pageAccessToken, pageConfig, postCarToPage, postUnpublishedTest, SOCIAL_HASHTAGS, uploadUnpublishedPhoto } from '../src/facebook';
 
 const PAGE = { pageId: '2123130504643292', token: 'PAGE_TOKEN_DERIVED', apiVersion: 'v27.0' };
 
@@ -94,7 +94,10 @@ describe('facebook posting', () => {
       'Colour: White',
       '',
       'View listing: https://capitalcars.in/x',
+      '',
+      SOCIAL_HASHTAGS.map((t) => `#${t}`).join(' '),
     ].join('\n'));
+    expect(SOCIAL_HASHTAGS.length).toBeLessThanOrEqual(30);
     expect(text).not.toContain('*');
     expect(text).not.toContain('MH43BE9697');
   });
