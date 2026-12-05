@@ -532,10 +532,14 @@ export class CarAutomation {
       // Conflict 2: a different car while another one waits for details. The new car wins.
       const notes: string[] = [];
       let held = pending;
+      // The waiting car is never dropped silently: the new car's messages are set aside, and the dealer
+      // finishes the waiting car with "done" (post it) or "cancel" (drop it), then sends the next car.
       if (held && differentCars(identify(held.details), sent)) {
-        notes.push(replies.previousDropped(carTitle(held.details)));
-        log.info('previous_car_dropped', { leadId });
-        held = null;
+        await this.store.lshift(batchKey, ids.length);
+        for (const id of ids) await this.store.del(keys.message(id));
+        await this.deps.reply(sender, replies.carWaiting(carTitle(held.details), sent?.label ?? 'the new car'));
+        log.info('new_car_held_back', { leadId });
+        return;
       }
 
       const session = this.deps.openDealersip(await this.getSession());

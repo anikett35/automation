@@ -421,17 +421,18 @@ km: 66000`));
     expect(await store.lrange(keys.batch(BOT, DEALER))).toEqual([]);
   });
 
-  it('a different car while one is held: the held car is dropped and the dealer is told', async () => {
+  it('a different car while one is held: nothing is dropped, the new car is held back and the dealer chooses', async () => {
     await store.set(keys.pending(BOT, DEALER), JSON.stringify({ details: { make: 'Maruti Suzuki', model: 'Baleno', year: 2016, price: 350000 }, photoMessageIds: ['old1'], askedAt: 1 }));
     const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
     await a.onMessage(event('n1', 'text', 'model: Maruti Suzuki Ciaz ZXI\nyear: 2014\nkm: 66000\nprice: 450000\ncolor: Black\ninterior: Beige\nvin: MA3ERLF1S00777777'));
     a.stop();
     await a.processBatch(sender);
-    // Same make, different model: a new car. Its own details are complete, so it is posted alone.
-    expect(created).toHaveLength(1);
-    expect(created[0]).toMatchObject({ trimId: 854 });
-    expect(uploads).toEqual([]); // the Baleno photo is not put on the Ciaz
-    expect(replies[0]).toContain('*Previous car not listed:* 2016 Maruti Suzuki Baleno');
+    // The Ciaz is not posted and the Baleno is still open.
+    expect(created).toHaveLength(0);
+    expect(uploads).toEqual([]);
+    expect(replies[0]).toContain('*Still open: 2016 Maruti Suzuki Baleno*');
+    expect(replies[0]).toContain('*done* → post 2016 Maruti Suzuki Baleno now');
+    expect(await store.get(keys.pending(BOT, DEALER))).not.toBeNull();
   });
 
   it('a price that cannot be right is never posted', async () => {

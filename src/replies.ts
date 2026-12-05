@@ -91,6 +91,15 @@ export function systemError(): string {
   return '*Not listed: system problem*\n\nPlease send *done* in a few minutes to try again.\nNo need to send the photos again.';
 }
 
+/** A second car arrived while the first is still open. Nothing is dropped; the dealer chooses. */
+export function carWaiting(openTitle: string, newTitle: string): string {
+  return [
+    `*Still open: ${openTitle}*`,
+    `The ${newTitle} was NOT added yet, to keep the two cars apart.`,
+    '*Choose:*\n*done* → post ' + openTitle + ' now (then send the next car)\n*cancel* → drop ' + openTitle + ' (then send the next car)',
+  ].join('\n\n');
+}
+
 export function mixedCars(names: string[]): string {
   return [
     '*Two different cars found*',
