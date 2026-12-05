@@ -32,6 +32,7 @@ import { carCaption, facebookEnabled, type FacebookPhoto } from './facebook';
 import { makeEnabled, sendToMake, type MakePayload } from './make';
 import type { Channels } from './conversation';
 import { storePhoto } from './media-store';
+import { storyCaption } from './story';
 import { toInstagramJpeg } from './instagram-image';
 import {
   ASK_ORDER, changeQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
@@ -74,6 +75,8 @@ interface StoredMessage {
 }
 
 export interface Deps {
+  /** Sends a photo with a caption (status-ready card). Optional: skipped when not set. */
+  replyImage?(sender: Sender, url: string, caption: string): Promise<void>;
   download(messageId: string): Promise<{ bytes: Uint8Array; mimeType: string }>;
   read: typeof readCarMessages;
   openDealersip(cookie: string | null): DealersipSession;
@@ -107,6 +110,7 @@ export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
     lookupRc,
     keepAlive: (cookie) => keepAlive(cfg.dealersip.baseUrl, cookie),
     async reply(sender, text) { await wapkit.sendText(sender.leadId, sender.botPhoneId, text); },
+    async replyImage(sender, url, caption) { await wapkit.sendImage(sender.leadId, sender.botPhoneId, url, caption); },
     async ask(sender, text, choices) {
       if (choices.length > 0 && cfg.wapkit.interactive) {
         try {
@@ -386,6 +390,25 @@ export class CarAutomation {
     } catch (error) {
       log.error('make_post_failed', { error: error instanceof Error ? error.message : String(error) });
       return '*Facebook / Instagram:* not sent this time. The website listing is done.';
+    }
+  }
+
+  /** Status-ready photo + text, sent after a successful Facebook / Instagram post. Skipped on failure. */
+  private async sendStoryCard(sender: Sender, details: CarDetails, trimName: string, photos: FacebookPhoto[], socialNote: string | null): Promise<void> {
+    if (!this.deps.replyImage || !this.cfg.mediaBaseUrl || photos.length === 0) return;
+    if (!socialNote || socialNote.includes('not sent')) return;
+    try {
+      const first = photos[0];
+      const url = `${this.cfg.mediaBaseUrl}/media/${storePhoto(first.bytes, first.mimeType)}`;
+      const caption = storyCaption({
+        title: [details.year, trimName].filter(Boolean).join(' '),
+        price: details.price, kilometers: details.kilometers, fuel: details.fuel,
+        owners: details.owners, insurance: details.insurance, registration: details.registration,
+      });
+      await this.deps.replyImage(sender, url, caption);
+      log.info('story_card_sent', { leadId: sender.leadId });
+    } catch (error) {
+      log.warn('story_card_failed', { error: error instanceof Error ? error.message : String(error) });
     }
   }
 
@@ -694,6 +717,7 @@ export class CarAutomation {
         });
         const socialNote = await this.postSocial(caption, socialPhotos, null, stockNumber, answer.channels ?? { facebook: true, instagram: true }, senderId(sender));
         await this.deps.reply(sender, `*${title}*\n*Not listed on the website* (no RC or VIN).\n${socialNote ?? ''}`);
+        await this.sendStoryCard(sender, details, trim?.trim.name ?? carTitle(details), socialPhotos, socialNote);
         log.info('social_only_posted', { leadId, photos: socialPhotos.length });
         return;
       }
@@ -784,6 +808,7 @@ export class CarAutomation {
         color: details.exteriorColor, rc: details.registration, pid, uploaded, photos: photoIds.length, link,
         notes: [...notes.filter((n) => !n.startsWith('*From RC')), ...(socialNote ? [socialNote] : [])],
       }));
+      await this.sendStoryCard(sender, details, trim!.trim.name, fbPhotos, socialNote);
       log.info('listed', { leadId, pid, trimId: trim!.trim.id, photos: uploaded });
     } catch (error) {
       if (error instanceof DealersipSessionExpiredError) {

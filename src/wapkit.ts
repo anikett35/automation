@@ -76,6 +76,18 @@ export class WapkitClient {
   }
 
   /** Sends a WhatsApp text in the dealer's conversation. Returns Wapkit's response. */
+  /** Sends one photo with a caption (Wapkit `media` message). The URL must be public. */
+  async sendImage(leadId: string, botPhoneId: string, url: string, caption: string): Promise<unknown> {
+    const res = await this.fetcher(`${this.baseUrl}/api/v1/messages/send`, {
+      method: 'POST',
+      headers: this.headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ leadId, botPhoneId, type: 'media', media: { type: 'image', url, caption } }),
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) throw new WapkitError(`Wapkit send: HTTP ${res.status} ${JSON.stringify(body).slice(0, 200)}`, res.status);
+    return body;
+  }
+
   async sendText(leadId: string, botPhoneId: string, text: string): Promise<unknown> {
     const res = await this.fetcher(`${this.baseUrl}/api/v1/messages/send`, {
       method: 'POST',
