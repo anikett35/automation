@@ -194,8 +194,14 @@ export class CarAutomation {
   async onMessage(event: MessageReceivedEvent): Promise<'ignored' | 'queued' | 'done' | 'cancelled'> {
     const { message, lead } = event.data;
     const sender: Sender = { botPhoneId: lead.botPhoneId ?? '', from: normalizePhone(lead.phoneNumber), leadId: lead.id };
-    if (message.direction && message.direction !== 'INBOUND') return 'ignored';
-    if (!isCarSender(this.cfg, sender.botPhoneId, sender.from)) return 'ignored';
+    if (message.direction && message.direction !== 'INBOUND') {
+      log.info('ignored_event', { reason: 'not_inbound', direction: message.direction });
+      return 'ignored';
+    }
+    if (!isCarSender(this.cfg, sender.botPhoneId, sender.from)) {
+      log.info('ignored_event', { reason: 'sender_or_phone_not_watched', botPhoneId: sender.botPhoneId, from: sender.from });
+      return 'ignored';
+    }
 
     // Tapped buttons / list rows arrive as "[Button Clicked: id | title]".
     const text = TEXT_TYPES.has(message.type) ? message.content ?? '' : '';
