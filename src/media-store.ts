@@ -1,9 +1,9 @@
-// Car photos kept in memory for a few hours, served at /media/<id>, so Make can read them.
+// Car photos kept in memory for 48 hours (Make retries queued cars for many hours), served at /media/<id>, so Make can read them.
 // The id is random and unguessable. Photos are also public on the website, so nothing secret is kept.
 
 import crypto from 'node:crypto';
 
-const TTL_MS = 6 * 60 * 60 * 1000;
+const TTL_MS = 48 * 60 * 60 * 1000;
 const MAX_PHOTOS = 300;
 
 export interface StoredPhoto {

@@ -125,7 +125,8 @@ describe('photo store and Make sender', () => {
     const id = storePhoto(new Uint8Array([9, 9]), 'image/jpeg', 1000);
     expect(id.length).toBeGreaterThanOrEqual(20);
     expect(getPhoto(id, 1000)?.mimeType).toBe('image/jpeg');
-    expect(getPhoto(id, 1000 + 7 * 60 * 60 * 1000)).toBeNull();
+    expect(getPhoto(id, 1000 + 47 * 60 * 60 * 1000)).not.toBeNull();
+    expect(getPhoto(id, 1000 + 49 * 60 * 60 * 1000)).toBeNull();
     expect(getPhoto('no-such-id', 1000)).toBeNull();
   });
 
