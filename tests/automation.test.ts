@@ -189,7 +189,7 @@ describe('vision', () => {
 describe('dealersip form', () => {
   it('builds the 48 purchase fields with the Capital Cars seller', () => {
     const f = buildPurchaseFields(cfg().dealersip, { details: { price: 650000, kilometers: 58000, year: 2014, vin: 'MA3ERLF1S00123456', exteriorColor: 'Black', interiorColor: 'Beige' }, trimId: 854, stockNumber: 'W261123001', purchaseDate: '2026-11-23' }, extractToken(FORM_HTML));
-    expect(f).toMatchObject({ __RequestVerificationToken: 'tok123', intSellerPartyId: '1', vcSellerName: 'Capital Cars', intTrimID: '854', decMaximumSellingPrice: '715000' });
+    expect(f).toMatchObject({ __RequestVerificationToken: 'tok123', intSellerPartyId: '1', vcSellerName: 'Capital Cars', intTrimID: '854', decMaximumSellingPrice: '650000' });
     expect(Object.keys(f)).toHaveLength(48);
   });
   it('builds the public link and normalises the session cookie', () => {

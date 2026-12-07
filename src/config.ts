@@ -125,7 +125,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       },
       defaultInteriorColor: env.DEALERSIP_DEFAULT_INTERIOR_COLOR ?? '',
       listingStatus: env.DEALERSIP_LISTING_STATUS === 'D' ? 'D' : 'P',
-      sellingMarginPercent: int(env.DEALERSIP_SELLING_MARGIN_PERCENT, 10),
+      sellingMarginPercent: int(env.DEALERSIP_SELLING_MARGIN_PERCENT, 0),
       siteUrl: env.DEALERSIP_SITE_URL ?? '',
     },
     visionModel: env.VISION_MODEL ?? '',
