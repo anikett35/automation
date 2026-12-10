@@ -98,6 +98,8 @@ export interface PurchaseInput {
   trimId: number;
   stockNumber: string;
   purchaseDate: string; // YYYY-MM-DD
+  /** Client's phone number (internal note in Dealersip only). */
+  client?: string;
 }
 
 /** The 48 form fields of /Inventory/UpdatePurchase (names captured from the live form). */
@@ -105,7 +107,7 @@ export function buildPurchaseFields(cfg: DealersipConfig, input: PurchaseInput, 
   const d = input.details;
   const price = Math.round(d.price ?? 0);
   const maxPrice = Math.round(price * (1 + cfg.sellingMarginPercent / 100));
-  const notes = [d.owners && `Owner: ${d.owners}`, d.insurance && `Insurance: ${d.insurance}`, d.fuel && `Fuel: ${d.fuel}`,
+  const notes = [input.client && `Client: ${input.client}`, d.owners && `Owner: ${d.owners}`, d.insurance && `Insurance: ${d.insurance}`, d.fuel && `Fuel: ${d.fuel}`,
     d.transmission && `Transmission: ${d.transmission}`, d.notes].filter(Boolean).join('\n').slice(0, 500);
   const highlights = (d.features ?? []).join(', ').slice(0, 1000);
   return {

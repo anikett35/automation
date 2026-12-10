@@ -27,6 +27,7 @@ function cfg(overrides: Partial<Config> = {}): Config {
     WAPKIT_BOT_PHONE_IDS: BOT, ALLOWED_SENDERS: DEALER, WAPKIT_WEBHOOK_SECRET: SECRET,
     WAPKIT_API_KEY: 'key', ADMIN_TOKEN: 'admintoken', BATCH_IDLE_SECONDS: '180', DEALERSIP_SITE_URL: 'https://capitalcars.in',
     CONFIRM_BEFORE_POST: '0', // the conversation tests switch it on
+    ASK_CLIENT_NUMBER: '0', // the client-number tests switch it on
   });
   return { ...base, keepAliveRetryMs: 0, ...overrides };
 }
@@ -821,8 +822,8 @@ describe('conversation flow', () => {
   const sender: Sender = { botPhoneId: BOT, from: DEALER, leadId: 'lead1' };
   const vision = { details: { make: 'Maruti Suzuki', model: 'Ciaz ZXI', year: 2014, exteriorColor: 'Black' }, carPhotoIndexes: [0], detailCardIndexes: [] };
 
-  function make(): CarAutomation {
-    return new CarAutomation(cfg({ confirmBeforePost: true }), store, {
+  function make(extra: Partial<Config> = {}): CarAutomation {
+    return new CarAutomation(cfg({ confirmBeforePost: true, ...extra }), store, {
       download: async () => ({ bytes: new Uint8Array([1]), mimeType: 'image/jpeg' }),
       read: (async () => { reads++; return vision; }) as unknown as Deps['read'],
       openDealersip: () => ({}) as any,
@@ -876,6 +877,45 @@ describe('conversation flow', () => {
     expect(created[0]).toMatchObject({ trimId: 854, details: { price: 450000, kilometers: 66000, interiorColor: 'Beige', vin: 'MA3ERLF1S00424242' } });
     expect(last().text).toContain('*Car listed on the website*');
     expect(reads).toBe(1); // only the first message needed the AI
+  });
+
+  it('client number: "1" then the number is stored on the car and shown in the completion, never posted', async () => {
+    const a = make({ askClient: true });
+    await a.onMessage(event('k1', 'image', '📎 Image received'));
+    await say(a, 'k2', 'Ciaz 2014 black\nvin: MA3ERLF1S00454545\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    expect(last().text).toContain('*Client number?*');
+    expect(last().choices).toEqual(['car_client_add', 'car_client_skip']);
+    expect(created).toHaveLength(0);
+    await say(a, 'k3', '1');
+    expect(last().text).toContain('*Type the client number*');
+    await say(a, 'k4', '+91 91720 03735');
+    expect(last().text).toContain('*Client:* 919172003735');
+    expect(last().choices).toEqual(['car_web', 'car_all', 'car_cancel']);
+    await say(a, 'k5', '1');
+    expect(created[0]).toMatchObject({ client: '919172003735' });
+    expect(last().text).toContain('*Client:* 919172003735');
+    expect(last().text).not.toMatch(/#|Instagram caption/);
+  });
+
+  it('client number: "2" skips the step; nothing stored', async () => {
+    const a = make({ askClient: true });
+    await a.onMessage(event('s1', 'image', '📎 Image received'));
+    await say(a, 's2', 'Ciaz 2014 black\nvin: MA3ERLF1S00464646\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    await say(a, 's3', '2');
+    expect(last().text).toContain('*Ready to post*');
+    expect(last().text).not.toContain('*Client:*');
+    await say(a, 's4', '1');
+    expect(created[0].client).toBeUndefined();
+  });
+
+  it('client number: a non-number while typing asks the number again', async () => {
+    const a = make({ askClient: true });
+    await a.onMessage(event('n1', 'image', '📎 Image received'));
+    await say(a, 'n2', 'Ciaz 2014 black\nvin: MA3ERLF1S00474747\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    await say(a, 'n3', '1');
+    await say(a, 'n4', 'ramesh bhai');
+    expect(last().text).toContain('*Type the client number*');
+    expect(created).toHaveLength(0);
   });
 
   it('Change -> Price -> new price -> summary again -> "haan" posts the corrected price', async () => {

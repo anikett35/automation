@@ -12,7 +12,7 @@ import { normalizeRc } from './dealersip/rc';
 import type { TrimOption } from './dealersip/trims';
 import { rupees } from './replies';
 
-export type AskField = RequiredField | 'confirm' | 'change';
+export type AskField = RequiredField | 'confirm' | 'change' | 'client' | 'clientNumber';
 
 export interface Choice {
   id: string;           // "car_..." so Wapkit's own flows never match it
@@ -41,6 +41,10 @@ export interface Answer {
   trim?: TrimOption;
   /** Dealer chose "Other": ask the same question again without options. */
   other?: boolean;
+  /** Client number typed for the car ("9172003735"), or "skip". Stored on the car, never posted. */
+  client?: string | 'skip';
+  /** Dealer chose "Add client number": the next message is the number. */
+  clientTyping?: boolean;
 }
 
 const NOT_AN_ANSWER: Answer = { consumed: false };
@@ -97,6 +101,16 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
   const tapped = tappedChoice(raw);
   if (tapped && !choice) return tapped === 'car_cancel' ? { consumed: true, action: 'cancel' } : { consumed: true };
 
+  if (ask.field === 'client') {
+    if (choice?.id === 'car_client_add') return { consumed: true, clientTyping: true };
+    if (choice?.id === 'car_client_skip') return { consumed: true, client: 'skip' };
+    return NOT_AN_ANSWER;
+  }
+  if (ask.field === 'clientNumber') {
+    const number = normalizeClient(raw);
+    return number ? { consumed: true, client: number } : NOT_AN_ANSWER;
+  }
+
   if (ask.field === 'confirm') {
     const channels = CHANNEL_CHOICES[choice?.id ?? ''];
     if (channels) return { consumed: true, action: 'post', channels };
@@ -150,6 +164,12 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
     }
   }
   return NOT_AN_ANSWER;
+}
+
+/** A client's phone number as typed: 10 to 13 digits, spaces / "+" / dashes ignored. Null otherwise. */
+export function normalizeClient(text: string): string | null {
+  const digits = String(text ?? '').replace(/[\s()+-]/g, '');
+  return /^\d{10,13}$/.test(digits) ? digits : null;
 }
 
 function titleCase(s: string): string {
@@ -232,6 +252,24 @@ export function confirmQuestion(): Question {
       { id: 'car_cancel', title: 'Cancel' },
     ] },
     text: '*Where do you want to post this car?*',
+  };
+}
+
+/** Asked once per car, before the posting menu: add the client's number or skip. */
+export function clientQuestion(): Question {
+  return {
+    ask: { field: 'client', choices: [
+      { id: 'car_client_add', title: 'Add client number' },
+      { id: 'car_client_skip', title: 'Skip' },
+    ] },
+    text: '*Client number?*\nStored on this car only. Not posted on the website, Facebook or Instagram.',
+  };
+}
+
+export function clientNumberQuestion(): Question {
+  return {
+    ask: { field: 'clientNumber', choices: [] },
+    text: '*Type the client number*\nexample: 9172003735',
   };
 }
 

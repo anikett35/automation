@@ -35,7 +35,7 @@ import { storePhoto } from './media-store';
 import { storyCaption } from './story';
 import { toInstagramJpeg } from './instagram-image';
 import {
-  ASK_ORDER, changeQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
+  ASK_ORDER, changeQuestion, clientNumberQuestion, clientQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
   type Ask, type Choice, type Question,
 } from './conversation';
 import { choosePlate, findRcInText, lookupRc, normalizeRc, rcDetails, type RcInfo } from './dealersip/rc';
@@ -63,6 +63,10 @@ export interface PendingCar {
   ask?: Ask;
   /** Model the dealer picked from the Dealersip list. */
   trimId?: number;
+  /** Client's phone number for this car (internal: Dealersip note and completion message only). */
+  client?: string;
+  /** Client question answered (number typed or skipped). */
+  clientDone?: boolean;
   trimName?: string;
   /** Dealer said "no number": post to Facebook / Instagram only, no website listing. */
   noNumber?: boolean;
@@ -480,7 +484,7 @@ export class CarAutomation {
         .filter((t) => t && t.trim());
 
       // Answers to the open question ("54000", "2", a tap) need no AI reading.
-      const answer: { details: CarDetails; action?: 'post' | 'change' | 'cancel'; channels?: Channels; changeField?: RequiredField; trim?: { id: number; name: string }; other?: boolean; any: boolean } = { details: {}, any: false };
+      const answer: { details: CarDetails; action?: 'post' | 'change' | 'cancel'; channels?: Channels; changeField?: RequiredField; trim?: { id: number; name: string }; other?: boolean; client?: string | 'skip'; clientTyping?: boolean; any: boolean } = { details: {}, any: false };
       const texts: string[] = [];
       for (const t of allTexts) {
         const r = interpretAnswer(pending?.ask, t);
@@ -492,6 +496,8 @@ export class CarAutomation {
         if (r.changeField) answer.changeField = r.changeField;
         if (r.trim) answer.trim = r.trim;
         if (r.other) answer.other = true;
+        if (r.client !== undefined) answer.client = r.client;
+        if (r.clientTyping) answer.clientTyping = true;
       }
       if (answer.action === 'cancel') {
         await this.store.del(keys.pending(botPhoneId, from));
@@ -636,9 +642,18 @@ export class CarAutomation {
       const noNumber = !!held?.noNumber || texts.some((t) => isNoNumberWord(t));
       const socialOnly = noNumber && !details.registration && !details.vin;
       const missing = missingFields(details, !!trim).filter((f) => !(socialOnly && f === 'vin'));
+      // Client number: asked once per car, after the details, before the posting menu. Stored on the
+      // car (Dealersip note, completion message). Never posted to website / Facebook / Instagram.
+      let client = held?.client;
+      let clientDone = !!held?.clientDone;
+      if (answer.client === 'skip') { client = undefined; clientDone = true; }
+      else if (answer.client) { client = answer.client; clientDone = true; }
+
       const keep = (ask?: Ask): PendingCar => ({
         details, photoMessageIds: photoIds, askedAt: this.deps.now(), ask,
         ...(noNumber ? { noNumber: true } : {}),
+        ...(client ? { client } : {}),
+        ...(clientDone ? { clientDone: true } : {}),
         ...(trim && trim.score === 100 ? { trimId: trim.trim.id, trimName: trim.trim.name } : {}),
       });
 
@@ -663,7 +678,7 @@ export class CarAutomation {
       let question: Question | null = null;
       const lastField = held?.ask?.field;
       if (answer.changeField) question = questionFor(answer.changeField, { modelOptions: modelChoiceOptions(trimOptions, details, 9), modelGiven: details.model });
-      else if (answer.other && lastField && lastField !== 'confirm' && lastField !== 'change') question = questionFor(lastField, { noChoices: true });
+      else if (answer.other && lastField && lastField !== 'confirm' && lastField !== 'change' && lastField !== 'client' && lastField !== 'clientNumber') question = questionFor(lastField, { noChoices: true });
       else if (answer.action === 'change') question = changeQuestion();
       else if (missing.length > 0) {
         const field = ASK_ORDER.find((f) => missing.includes(f))!;
@@ -680,6 +695,18 @@ export class CarAutomation {
         return;
       }
 
+      // Client number step: "1" add (then the number is typed), "2" skip. Not optional: the car waits here.
+      if (this.cfg.askClient && (!clientDone || answer.clientTyping)) {
+        const typingNumber = !!answer.clientTyping || (lastField === 'clientNumber' && !answer.client);
+        const cq = typingNumber ? clientNumberQuestion() : clientQuestion();
+        await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(keep(cq.ask)), { ttlMs: PENDING_TTL_MS });
+        await this.store.lshift(batchKey, ids.length);
+        for (const id of ids) if (!photoIds.includes(id)) await this.store.del(keys.message(id));
+        await this.deps.ask(sender, replies.questionMessage(title, summaryLine(details, trim?.trim.name ?? null, photoIds.length), notes, cq.text), cq.ask.choices);
+        log.info('waiting_for_client', { leadId, typingNumber });
+        return;
+      }
+
       // Everything is there. Show it and ask before posting, unless the dealer already said "post"
       // (or "done" on the summary), or confirmation is switched off.
       const confirmed = answer.action === 'post' || (asked && lastField === 'confirm') || !this.cfg.confirmBeforePost;
@@ -690,7 +717,7 @@ export class CarAutomation {
         await this.deps.ask(sender, replies.readyToPost({
           trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
           color: details.exteriorColor, interior: details.interiorColor, rc: details.registration, vin: details.vin, photos: photoIds.length,
-          notes,
+          client, notes,
         }) + '\n\n' + q.text, q.ask.choices);
         log.info('waiting_for_confirm', { leadId });
         return;
@@ -726,7 +753,7 @@ export class CarAutomation {
           kilometers: details.kilometers!, color: details.exteriorColor, link: null,
         });
         const socialNote = await this.postSocial(caption, socialPhotos, null, stockNumber, answer.channels ?? { facebook: true, instagram: true }, senderId(sender));
-        await this.deps.reply(sender, `*${title}*\n*Not listed on the website* (no RC or VIN).\n${socialNote ?? ''}`);
+        await this.deps.reply(sender, `*${title}*\n*Not listed on the website* (no RC or VIN).${client ? `\n*Client:* ${client}` : ''}\n${socialNote ?? ''}`);
         await this.sendStoryCard(sender, details, trim?.trim.name ?? carTitle(details), socialPhotos, socialNote);
         log.info('social_only_posted', { leadId, photos: socialPhotos.length });
         return;
@@ -761,7 +788,7 @@ export class CarAutomation {
           socialNote = await this.postSocial(caption, socialPhotos, null, stockNumber, channels, senderId(sender));
         }
         for (const id of ids) await this.store.del(keys.message(id));
-        await this.deps.reply(sender, replies.alreadyListed(title, vin) + (socialNote ? `\n\n${socialNote}` : ''));
+        await this.deps.reply(sender, replies.alreadyListed(title, vin, client) + (socialNote ? `\n\n${socialNote}` : ''));
         log.info('already_listed_social', { leadId, social: !!socialNote });
         return;
       }
@@ -775,7 +802,7 @@ export class CarAutomation {
         const n = await this.store.incr(keys.stock(day.compact));
         stockNumber = `W${day.compact}${String(n % 1000).padStart(3, '0')}`;
         try {
-          pid = await this.deps.create(session, this.cfg.dealersip, { details, trimId: trim!.trim.id, stockNumber, purchaseDate: day.iso }, formHtml);
+          pid = await this.deps.create(session, this.cfg.dealersip, { details, trimId: trim!.trim.id, stockNumber, purchaseDate: day.iso, client }, formHtml);
           break;
         } catch (error) {
           const duplicate = error instanceof DealersipError && /duplicate stock number/i.test(error.message);
@@ -815,7 +842,7 @@ export class CarAutomation {
       const socialNote = await this.postSocial(socialCaption, fbPhotos, link, stockNumber, channels, senderId(sender));
       await this.deps.reply(sender, replies.listed({
         trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
-        color: details.exteriorColor, rc: details.registration, pid, uploaded, photos: photoIds.length, link,
+        color: details.exteriorColor, rc: details.registration, pid, uploaded, photos: photoIds.length, link, client,
         notes: [...notes.filter((n) => !n.startsWith('*From RC')), ...(socialNote ? [socialNote] : [])],
       }));
       await this.sendStoryCard(sender, details, trim!.trim.name, fbPhotos, socialNote);

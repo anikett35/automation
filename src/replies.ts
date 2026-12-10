@@ -61,7 +61,7 @@ export function missingDetails(r: MissingReply): string {
 
 export function listed(r: {
   trimName: string; year?: number; price: number; kilometers: number; color?: string;
-  rc?: string; pid: number; uploaded: number; photos: number; link?: string | null; notes?: string[];
+  rc?: string; pid: number; uploaded: number; photos: number; link?: string | null; notes?: string[]; client?: string;
 }): string {
   const rows = [
     `*Car:* ${r.trimName}`,
@@ -70,6 +70,7 @@ export function listed(r: {
     `*Kilometres:* ${r.kilometers.toLocaleString('en-IN')} km`,
     r.color ? `*Colour:* ${r.color}` : null,
     r.rc ? `*RC:* ${r.rc}` : null,
+    r.client ? `*Client:* ${r.client}` : null,
     `*Stock no:* ${r.pid}`,
     `*Photos:* ${r.uploaded} of ${r.photos} uploaded`,
   ].filter(Boolean).join('\n');
@@ -79,8 +80,8 @@ export function listed(r: {
   return parts.join('\n\n');
 }
 
-export function alreadyListed(title: string, vin: string): string {
-  return `*Already listed*\n\n${title} (VIN ${vin}) is already on the website.\nIt was not posted again on the website.`;
+export function alreadyListed(title: string, vin: string, client?: string): string {
+  return `*Already listed*\n\n${title} (VIN ${vin}) is already on the website.\nIt was not posted again on the website.${client ? `\n*Client:* ${client}` : ''}`;
 }
 
 export function cancelled(): string {
@@ -168,7 +169,7 @@ export function questionMessage(title: string, summary: string, notes: string[],
 /** Everything the listing will show, before the dealer confirms. */
 export function readyToPost(r: {
   trimName: string; year?: number; price: number; kilometers: number; color?: string; interior?: string;
-  rc?: string; vin?: string; photos: number; notes?: string[];
+  rc?: string; vin?: string; photos: number; notes?: string[]; client?: string;
 }): string {
   const rows = [
     `*Car:* ${r.trimName}`,
@@ -179,6 +180,7 @@ export function readyToPost(r: {
     r.interior ? `*Interior:* ${r.interior}` : null,
     r.rc ? `*RC:* ${r.rc}` : null,
     r.vin ? `*VIN:* ${r.vin}` : null,
+    r.client ? `*Client:* ${r.client}` : null,
     `*Photos:* ${r.photos}`,
   ].filter(Boolean).join('\n');
   return ['*Ready to post*', rows, ...(r.notes ?? [])].join('\n\n');

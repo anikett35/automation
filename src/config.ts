@@ -31,6 +31,8 @@ export interface Config {
   allowedSenders: string[];
   /** Show a summary with "Post now / Change / Cancel" before posting (CONFIRM_BEFORE_POST, default on). */
   confirmBeforePost: boolean;
+  /** Ask for the client's number on each car (ASK_CLIENT_NUMBER, default on). Stored internally only. */
+  askClient: boolean;
   /** A batch is processed after this long without a new message from the sender. */
   batchIdleMs: number;
   /** Wait before re-checking a failed keep-alive (tests set 0). */
@@ -112,6 +114,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     allowedSenders: list(env.ALLOWED_SENDERS).map(normalizePhone).filter(Boolean),
     batchIdleMs: int(env.BATCH_IDLE_SECONDS, 180) * 1000,
     confirmBeforePost: !(env.CONFIRM_BEFORE_POST === '0' || env.CONFIRM_BEFORE_POST === 'false'),
+    askClient: !(env.ASK_CLIENT_NUMBER === '0' || env.ASK_CLIENT_NUMBER === 'false'),
     dealersip: {
       baseUrl: (env.DEALERSIP_BASE_URL || 'https://app.dealersip.com').replace(/\/+$/, ''),
       seller: {
