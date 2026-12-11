@@ -269,7 +269,7 @@ export function clientQuestion(): Question {
 export function clientNumberQuestion(): Question {
   return {
     ask: { field: 'clientNumber', choices: [] },
-    text: '*Type the client number*\nexample: 9172003735',
+    text: '*Type the client number*\n10 digits, with country code if any. Example: 98XXXXXXXX',
   };
 }
 
