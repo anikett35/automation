@@ -17,6 +17,8 @@ export interface FacebookPhoto {
   bytes: Uint8Array;
   mimeType: string;
   name: string;
+  /** Wapkit message id of the photo: Make / Instagram links are made from it, bytes are not stored. */
+  messageId?: string;
 }
 
 export class FacebookError extends Error {

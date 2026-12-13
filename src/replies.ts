@@ -84,6 +84,10 @@ export function alreadyListed(title: string, vin: string, client?: string): stri
   return `*Already listed*\n\n${title} (VIN ${vin}) is already on the website.\nIt was not posted again on the website.${client ? `\n*Client:* ${client}` : ''}`;
 }
 
+export function nothingReceived(): string {
+  return '*Nothing new to check.*\nIf your car got no reply, send its photos and details again, then *done*.';
+}
+
 export function cancelled(): string {
   return '*Cancelled*\n\nThis car was dropped. Send the next car any time.';
 }

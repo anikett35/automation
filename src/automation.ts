@@ -31,7 +31,7 @@ import { carsInBatch, differentCars, identify, modelChoiceOptions, priceLooksWro
 import { carCaption, facebookEnabled, type FacebookPhoto } from './facebook';
 import { makeEnabled, sendToMake, type MakePayload } from './make';
 import type { Channels } from './conversation';
-import { storePhoto } from './media-store';
+import { cacheGet, cachePut, LINK_TTL_MS, newPhotoId, type Photo, type PhotoKind } from './media-store';
 import { storyCaption } from './story';
 import { toInstagramJpeg } from './instagram-image';
 import {
@@ -382,18 +382,12 @@ export class CarAutomation {
       return '*Facebook / Instagram:* not sent, server setting missing.';
     }
     try {
-      const urls = photos.map((p) => `${this.cfg.mediaBaseUrl}/media/${storePhoto(p.bytes, p.mimeType)}`);
-      // Instagram gets a 4:5 copy of every photo (see instagram-image.ts). Falls back to the original.
-      const igPhotos: string[] = [];
-      for (const [i, p] of photos.entries()) {
-        try {
-          const ig = await toInstagramJpeg(p.bytes);
-          igPhotos.push(`${this.cfg.mediaBaseUrl}/media/${storePhoto(ig, 'image/jpeg')}`);
-        } catch (error) {
-          log.warn('instagram_resize_failed', { photo: i + 1, error: error instanceof Error ? error.message : String(error) });
-          igPhotos.push(urls[i]);
-        }
-      }
+      // Links only: Make / Instagram fetch each photo from Wapkit through /media (see servePhoto).
+      const withId = photos.filter((p) => p.messageId);
+      if (withId.length === 0) return '*Facebook / Instagram:* not sent, photos not available.';
+      const urls = await Promise.all(withId.map((p) => this.photoLink(p.messageId!, 'original')));
+      // Instagram gets a 4:5 JPEG copy of every photo (see instagram-image.ts). Falls back to the original.
+      const igPhotos = await Promise.all(withId.map((p) => this.photoLink(p.messageId!, 'instagram')));
       await this.deps.makePost({ caption, link, stockNumber, photos: urls, photoUrl: igPhotos[0], igPhotos, channels, replyTo });
       const where = [channels.facebook ? 'Facebook' : null, channels.instagram ? 'Instagram' : null].filter(Boolean).join(' and ');
       return `*${where}:* sent. Links follow shortly.`;
@@ -403,13 +397,49 @@ export class CarAutomation {
     }
   }
 
+  /** A public link to one Wapkit photo. Only the message id is stored, not the photo. */
+  private async photoLink(messageId: string, kind: PhotoKind): Promise<string> {
+    const id = newPhotoId();
+    await this.store.set(keys.media(id), JSON.stringify({ messageId, kind }), { ttlMs: LINK_TTL_MS });
+    return `${this.cfg.mediaBaseUrl}/media/${id}`;
+  }
+
+  /**
+   * Serves one /media/<id> link for Make / Instagram. Bytes come from Wapkit on demand and sit in a
+   * small cache for a few minutes. Null when the link is unknown or Wapkit no longer has the photo.
+   */
+  async servePhoto(id: string): Promise<Photo | null> {
+    const hit = cacheGet(id, this.deps.now());
+    if (hit) return hit;
+    const raw = await this.store.get(keys.media(id));
+    if (!raw) return null;
+    const link = JSON.parse(raw) as { messageId: string; kind: PhotoKind };
+    let out: Photo;
+    try {
+      out = await this.deps.download(link.messageId);
+    } catch (error) {
+      log.warn('media_fetch_failed', { messageId: link.messageId, error: error instanceof Error ? error.message : String(error) });
+      return null;
+    }
+    if (link.kind === 'instagram') {
+      try {
+        out = { bytes: await toInstagramJpeg(out.bytes), mimeType: 'image/jpeg' };
+      } catch (error) {
+        log.warn('instagram_resize_failed', { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    cachePut(id, out.bytes, out.mimeType, this.deps.now());
+    return out;
+  }
+
   /** Status-ready photo + text, sent after a successful Facebook / Instagram post. Skipped on failure. */
   private async sendStoryCard(sender: Sender, details: CarDetails, trimName: string, photos: FacebookPhoto[], socialNote: string | null): Promise<void> {
     if (!this.deps.replyImage || !this.cfg.mediaBaseUrl || photos.length === 0) return;
     if (!socialNote || socialNote.includes('not sent')) return;
     try {
       const first = photos[0];
-      const url = `${this.cfg.mediaBaseUrl}/media/${storePhoto(first.bytes, first.mimeType)}`;
+      if (!first.messageId) return;
+      const url = await this.photoLink(first.messageId, 'original');
       const caption = storyCaption({
         title: [details.year, trimName].filter(Boolean).join(' '),
         price: details.price, kilometers: details.kilometers, fuel: details.fuel,
@@ -471,7 +501,17 @@ export class CarAutomation {
       const pending: PendingCar | null = pendingRaw ? JSON.parse(pendingRaw) : null;
       // Nothing new and no held car: nothing to do. A held car with no new messages ("done") is
       // checked again, e.g. after a Dealersip model was added or the matching improved.
-      if (ids.length === 0 && !(pending && asked)) return;
+      if (ids.length === 0 && !(pending && asked)) {
+        // "done" with nothing to read (the photos never reached the bot, or were already handled):
+        // answer it, never leave "Checking your car now" without a follow-up.
+        if (asked && !pending) {
+          await this.store.del(keys.acked(botPhoneId, from));
+          await this.store.srem(keys.active, senderId(sender));
+          await this.deps.reply(sender, replies.nothingReceived());
+          log.warn('done_without_messages', { leadId });
+        }
+        return;
+      }
       await this.store.del(keys.acked(botPhoneId, from));
 
       const messages: StoredMessage[] = [];
@@ -740,7 +780,7 @@ export class CarAutomation {
           try {
             const photo = inMemory.get(id) ?? { id, ...(await this.deps.download(id)) };
             const ext = /png/i.test(photo.mimeType) ? 'png' : 'jpg';
-            socialPhotos.push({ bytes: photo.bytes, mimeType: photo.mimeType, name: `NONUM-${socialPhotos.length + 1}.${ext}` });
+            socialPhotos.push({ bytes: photo.bytes, mimeType: photo.mimeType, name: `NONUM-${socialPhotos.length + 1}.${ext}`, messageId: id });
           } catch (error) {
             log.warn('social_photo_failed', { leadId, messageId: id, error });
           }
@@ -774,7 +814,7 @@ export class CarAutomation {
             try {
               const photo = inMemory.get(id) ?? { id, ...(await this.deps.download(id)) };
               const ext = /png/i.test(photo.mimeType) ? 'png' : 'jpg';
-              socialPhotos.push({ bytes: photo.bytes, mimeType: photo.mimeType, name: `SOCIAL-${socialPhotos.length + 1}.${ext}` });
+              socialPhotos.push({ bytes: photo.bytes, mimeType: photo.mimeType, name: `SOCIAL-${socialPhotos.length + 1}.${ext}`, messageId: id });
             } catch (error) {
               log.warn('social_photo_failed', { leadId, messageId: id, error });
             }
@@ -824,7 +864,7 @@ export class CarAutomation {
           const ext = /png/i.test(photo.mimeType) ? 'png' : 'jpg';
           const name = `${stockNumber}-${i + 1}.${ext}`;
           await this.deps.upload(session, pid, photo.bytes, name, photo.mimeType);
-          fbPhotos.push({ bytes: photo.bytes, mimeType: photo.mimeType, name });
+          fbPhotos.push({ bytes: photo.bytes, mimeType: photo.mimeType, name, messageId: id });
           uploaded++;
         } catch (error) {
           log.warn('photo_upload_failed', { leadId, pid, messageId: id, error });

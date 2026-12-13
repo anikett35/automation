@@ -22,7 +22,7 @@ import { RemoteLogin } from './remote-login';
 import { facebookEnabled, pageAccessToken, postUnpublishedTest } from './facebook';
 import { publishInstagramPhoto } from './instagram';
 import { privacyPage, termsPage } from './legal-pages';
-import { getPhoto, storePhoto } from './media-store';
+import { cachePut, newPhotoId } from './media-store';
 
 const MAX_BODY = 1024 * 1024;
 const KEEPALIVE_MS = 4 * 60_000;
@@ -62,9 +62,9 @@ export function createServer(automation: CarAutomation, cfg = loadConfig(), remo
       if (remoteLogin && url.pathname.startsWith('/login/') && (await remoteLogin.handle(req, res, url.pathname, () => readBody(req)))) return;
 
       // Public pages Meta asks for (Facebook app: privacy policy and terms URLs).
-      // Car photos for Make.com (random, short-lived ids; see media-store.ts).
+      // Car photos for Make.com / Instagram (random, short-lived ids; see media-store.ts).
       if (req.method === 'GET' && url.pathname.startsWith('/media/')) {
-        const photo = getPhoto(url.pathname.slice('/media/'.length));
+        const photo = await automation.servePhoto(url.pathname.slice('/media/'.length));
         if (!photo) return send(res, 404, { error: 'not found' });
         res.writeHead(200, { 'Content-Type': photo.mimeType, 'Cache-Control': 'no-store' });
         return res.end(Buffer.from(photo.bytes));
@@ -146,13 +146,14 @@ export function createServer(automation: CarAutomation, cfg = loadConfig(), remo
           }
         }
         if (url.pathname === '/admin/media-upload') {
-          // Test photos only: stores one image and returns its public URL (Instagram needs a public URL).
+          // Test photos only: holds one image for 10 minutes and returns its public URL (Instagram needs a public URL).
           const chunks: Buffer[] = [];
           let size = 0;
           for await (const c of req) { size += (c as Buffer).length; if (size > 8 * 1024 * 1024) return send(res, 413, { error: 'too large' }); chunks.push(c as Buffer); }
           const mime = String(req.headers['content-type'] ?? 'image/jpeg');
           if (!mime.startsWith('image/')) return send(res, 400, { error: 'send an image Content-Type' });
-          const id = storePhoto(Buffer.concat(chunks), mime);
+          const id = newPhotoId();
+          cachePut(id, Buffer.concat(chunks), mime);
           return send(res, 200, { url: `${cfg.mediaBaseUrl}/media/${id}` });
         }
         if (url.pathname === '/admin/instagram-test') {

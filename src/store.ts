@@ -129,6 +129,8 @@ export function openStore(redisUrl: string, stateFile: string): Store {
 
 export const keys = {
   session: 'dealersip:session',
+  /** Photo link id -> Wapkit message id (see media-store.ts). */
+  media: (id: string) => `media:${id}`,
   /** Message ids of a sender's current batch. */
   batch: (bot: string, from: string) => `batch:${bot}:${from}`,
   /** Snapshot of one message from the webhook (type, content). */

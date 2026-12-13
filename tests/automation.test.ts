@@ -295,6 +295,44 @@ describe('automation', () => {
     expect(await store.get(keys.pending(BOT, DEALER))).toBeNull();
   });
 
+  it('sends Make photo links only; they still serve from Wapkit after a restart, and no photo is stored', async () => {
+    const card = { details: { make: 'Maruti Suzuki', model: 'Ciaz', variant: 'ZXI', year: 2014, exteriorColor: 'Black' }, carPhotoIndexes: [0, 1] };
+    const social = cfg({ make: { webhookUrl: 'https://hook.example/x', webhookUrlInstagram: '', apiKey: 'K' }, mediaBaseUrl: 'https://bot.example' });
+    const posts: any[] = [];
+    const a = new CarAutomation(social, store, deps(card, { makePost: async (p) => { posts.push(p); } }));
+    await a.onMessage(event('p1', 'image', '📎 Image received'));
+    await a.onMessage(event('p2', 'image', '📎 Image received'));
+    await a.onMessage(event('t1', 'text', 'km: 66000\nprice: 4.5 lakh\nvin: MA3ERLF1S00565656\ninterior: Beige'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(posts).toHaveLength(1);
+    const { photos, igPhotos } = posts[0];
+    expect(photos).toHaveLength(2);
+    expect(igPhotos).toHaveLength(2);
+    for (const url of [...photos, ...igPhotos]) expect(url).toMatch(/^https:\/\/bot\.example\/media\/[\w-]{20,}$/);
+
+    // A new instance (restart / redeploy) fetches the photo from Wapkit when asked.
+    const fetched: string[] = [];
+    const b = new CarAutomation(social, store, deps(card, { download: async (id) => { fetched.push(id); return { bytes: new Uint8Array([7]), mimeType: 'image/png' }; } }));
+    const id = (url: string) => url.split('/media/')[1];
+    expect(await b.servePhoto(id(photos[1]))).toMatchObject({ mimeType: 'image/png' });
+    await b.servePhoto(id(photos[1])); // second fetch comes from the cache
+    expect(fetched).toEqual(['p2']);
+    expect(await b.servePhoto('no-such-link')).toBeNull();
+
+    const gone = new CarAutomation(social, store, deps(card, { download: async () => { throw new Error('404'); } }));
+    expect(await gone.servePhoto(id(photos[0]))).toBeNull();
+  });
+
+  it('answers "done" when no photos or details reached the bot', async () => {
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
+    expect(await a.onMessage(event('d1', 'text', 'done'))).toBe('done');
+    a.stop();
+    await a.processBatch(sender, true);
+    expect(replies.at(-1)).toContain('*Nothing new to check.*');
+    expect(await store.smembers(keys.active)).toEqual([]);
+  });
+
   it('a corrected model drops the old variant', async () => {
     await store.set(keys.pending(BOT, DEALER), JSON.stringify({ details: { make: 'Mahindra', model: 'Thar Roxx', variant: 'AX7L', year: 2026, kilometers: 22000, price: 2075000, exteriorColor: 'White', fuel: 'Diesel' }, photoMessageIds: [], askedAt: 1 }));
     const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
@@ -992,6 +1030,11 @@ describe('server', () => {
       const set = await fetch(`${base}/admin/dealersip-session`, { method: 'POST', body: '{"cookie":"good"}', headers: { Authorization: 'Bearer admintoken' } });
       expect(set.status).toBe(200);
       expect(await (await fetch(`${base}/health`)).json()).toMatchObject({ ok: true, dealersipSessionStored: true });
+
+      await store.set(keys.media('link1'), JSON.stringify({ messageId: 'm9', kind: 'original' }));
+      const photo = await fetch(`${base}/media/link1`);
+      expect([photo.status, photo.headers.get('content-type')]).toEqual([200, 'image/jpeg']);
+      expect((await fetch(`${base}/media/unknown`)).status).toBe(404);
     } finally {
       a.stop();
       server.close();

@@ -120,14 +120,20 @@ describe('public legal pages', () => {
 });
 
 describe('photo store and Make sender', () => {
-  it('stores a photo under a random id, serves it until it expires, and caps the count', async () => {
-    const { storePhoto, getPhoto } = await import('../src/media-store');
-    const id = storePhoto(new Uint8Array([9, 9]), 'image/jpeg', 1000);
+  it('keeps fetched photo bytes only for a few minutes, and never more than the byte cap', async () => {
+    const { newPhotoId, cachePut, cacheGet } = await import('../src/media-store');
+    const id = newPhotoId();
     expect(id.length).toBeGreaterThanOrEqual(20);
-    expect(getPhoto(id, 1000)?.mimeType).toBe('image/jpeg');
-    expect(getPhoto(id, 1000 + 47 * 60 * 60 * 1000)).not.toBeNull();
-    expect(getPhoto(id, 1000 + 49 * 60 * 60 * 1000)).toBeNull();
-    expect(getPhoto('no-such-id', 1000)).toBeNull();
+    cachePut(id, new Uint8Array([9, 9]), 'image/jpeg', 1000);
+    expect(cacheGet(id, 1000)?.mimeType).toBe('image/jpeg');
+    expect(cacheGet(id, 1000 + 9 * 60 * 1000)).not.toBeNull();
+    expect(cacheGet(id, 1000 + 11 * 60 * 1000)).toBeNull();
+    expect(cacheGet('no-such-id', 1000)).toBeNull();
+
+    const big = () => new Uint8Array(12 * 1024 * 1024);
+    for (const key of ['a', 'b', 'c']) cachePut(key, big(), 'image/jpeg', 5000);
+    expect(cacheGet('a', 5000)).toBeNull(); // oldest dropped: 36 MB is over the 30 MB cap
+    expect(cacheGet('c', 5000)).not.toBeNull();
   });
 
   it('posts the car to the Make webhook with the API key header and the photo links', async () => {
