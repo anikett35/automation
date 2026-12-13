@@ -14,7 +14,7 @@ import { choosePlate, findRcInText, makeFromTrim, normalizeRc, parseRcResponse, 
 import { parseImageReading, readCarMessages, type VisionProvider } from '../src/dealersip/vision';
 import { buildPurchaseFields, DealersipError, DealersipSessionExpiredError, extractToken, listingUrl, keepAlive, normalizeSessionCookie } from '../src/dealersip/client';
 import { CarAutomation, type Deps, type Sender } from '../src/automation';
-import { interpretAnswer, numberedOptions, questionFor, tappedChoice } from '../src/conversation';
+import { interpretAnswer, numberedOptions, parseClient, questionFor, tappedChoice } from '../src/conversation';
 import { createServer } from '../src/server';
 import { RemoteLogin } from '../src/remote-login';
 
@@ -807,6 +807,19 @@ RC MH31FA1234`])).toBe('MH31FA1234');
 
 // ── Conversation: one question at a time, options to tap ────────────────────────────────
 
+describe('parseClient', () => {
+  it('takes name and number in any order, and nothing without a full number', () => {
+    expect(parseClient('9172003735')).toBe('9172003735');
+    expect(parseClient('Ramesh 9172003735')).toBe('Ramesh 9172003735');
+    expect(parseClient('9172003735, Ramesh Patil')).toBe('Ramesh Patil 9172003735');
+    expect(parseClient('client: Ramesh - 91720-03735')).toBe('Ramesh 9172003735');
+    expect(parseClient('Ramesh')).toBeNull();
+    expect(parseClient('Ramesh 12345')).toBeNull();
+    expect(parseClient('price: 1850000000')).toBeNull();
+    expect(parseClient('Swift 2019 white 45000 km price 5 lakh owner first call 9172003735 today')).toBeNull();
+  });
+});
+
 describe('conversation answers', () => {
   const ask = (field: any) => questionFor(field).ask;
 
@@ -921,11 +934,11 @@ describe('conversation flow', () => {
     const a = make({ askClient: true });
     await a.onMessage(event('k1', 'image', '📎 Image received'));
     await say(a, 'k2', 'Ciaz 2014 black\nvin: MA3ERLF1S00454545\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
-    expect(last().text).toContain('*Client number?*');
+    expect(last().text).toContain('*Client details?*');
     expect(last().choices).toEqual(['car_client_add', 'car_client_skip']);
     expect(created).toHaveLength(0);
     await say(a, 'k3', '1');
-    expect(last().text).toContain('*Type the client number*');
+    expect(last().text).toContain('*Type the client name and number*');
     await say(a, 'k4', '+91 91720 03735');
     expect(last().text).toContain('*Client:* 919172003735');
     expect(last().choices).toEqual(['car_web', 'car_all', 'car_cancel']);
@@ -946,13 +959,31 @@ describe('conversation flow', () => {
     expect(created[0].client).toBeUndefined();
   });
 
-  it('client number: a non-number while typing asks the number again', async () => {
+  it('client: name and number are stored together; "2" while typing continues without a client', async () => {
+    const a = make({ askClient: true });
+    await a.onMessage(event('g1', 'image', '📎 Image received'));
+    await say(a, 'g2', 'Ciaz 2014 black\nvin: MA3ERLF1S00484848\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    await say(a, 'g3', '1');
+    await say(a, 'g4', 'Ramesh Patil +91 91720 03735');
+    expect(last().text).toContain('*Client:* Ramesh Patil 919172003735');
+    await say(a, 'g5', '1');
+    expect(created[0]).toMatchObject({ client: 'Ramesh Patil 919172003735' });
+
+    await a.onMessage(event('h1', 'image', '📎 Image received'));
+    await say(a, 'h2', 'Ciaz 2014 black\nvin: MA3ERLF1S00494949\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    await say(a, 'h3', '1');
+    await say(a, 'h4', '2');
+    expect(last().text).toContain('*Ready to post*');
+    expect(last().text).not.toContain('*Client:*');
+  });
+
+  it('client: a non-number while typing asks again', async () => {
     const a = make({ askClient: true });
     await a.onMessage(event('n1', 'image', '📎 Image received'));
     await say(a, 'n2', 'Ciaz 2014 black\nvin: MA3ERLF1S00474747\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
     await say(a, 'n3', '1');
     await say(a, 'n4', 'ramesh bhai');
-    expect(last().text).toContain('*Type the client number*');
+    expect(last().text).toContain('*Type the client name and number*');
     expect(created).toHaveLength(0);
   });
 

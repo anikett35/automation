@@ -41,7 +41,7 @@ export interface Answer {
   trim?: TrimOption;
   /** Dealer chose "Other": ask the same question again without options. */
   other?: boolean;
-  /** Client number typed for the car ("9172003735"), or "skip". Stored on the car, never posted. */
+  /** Client typed for the car ("Ramesh 9172003735"), or "skip". Stored on the car, never posted. */
   client?: string | 'skip';
   /** Dealer chose "Add client number": the next message is the number. */
   clientTyping?: boolean;
@@ -92,6 +92,13 @@ const KM = /^\s*[\d][\d.,]*\s*(?:k|thousand)?\s*(?:km|kms|kilometers|kilometres)
 export function interpretAnswer(ask: Ask | null | undefined, text: string): Answer {
   if (!ask || !text || !text.trim()) return NOT_AN_ANSWER;
   const raw = text.trim();
+  // Client step: "Ramesh 9172003735" (name and number together, or only the number); "2" = no client.
+  // Read before the "key: value" rule, so "Ramesh: 9172003735" and "mobile: 9172003735" work too.
+  if (ask.field === 'clientNumber' && !tappedChoice(raw)) {
+    if (/^(2|skip)[.)]?$/i.test(raw)) return { consumed: true, client: 'skip' };
+    const client = parseClient(raw);
+    return client ? { consumed: true, client } : NOT_AN_ANSWER;
+  }
   // "price: 450000" / "km: 54000" lines name their own field: the normal reading handles them, so
   // they are never taken as the answer to a different question.
   if (/^\s*[a-z][a-z _]{0,20}\s*[:=]/i.test(raw) && !tappedChoice(raw)) return NOT_AN_ANSWER;
@@ -105,10 +112,6 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
     if (choice?.id === 'car_client_add') return { consumed: true, clientTyping: true };
     if (choice?.id === 'car_client_skip') return { consumed: true, client: 'skip' };
     return NOT_AN_ANSWER;
-  }
-  if (ask.field === 'clientNumber') {
-    const number = normalizeClient(raw);
-    return number ? { consumed: true, client: number } : NOT_AN_ANSWER;
   }
 
   if (ask.field === 'confirm') {
@@ -166,10 +169,28 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
   return NOT_AN_ANSWER;
 }
 
-/** A client's phone number as typed: 10 to 13 digits, spaces / "+" / dashes ignored. Null otherwise. */
-export function normalizeClient(text: string): string | null {
-  const digits = String(text ?? '').replace(/[\s()+-]/g, '');
-  return /^\d{10,13}$/.test(digits) ? digits : null;
+/**
+ * A client as typed: "Ramesh Patil +91 91720 03735", "9172003735 Ramesh" or only the number.
+ * Returns "name number" (or the number). Null without a 10 to 13 digit phone number, and for long
+ * messages (a car's details with a phone number in them are not a client).
+ */
+export function parseClient(text: string): string | null {
+  const line = String(text ?? '').trim().replace(/\s+/g, ' ');
+  if (line.length > 60) return null;
+  const match = line.match(/\+?\(?\d[\d ()-]{8,}\d/);
+  if (!match) return null;
+  const digits = match[0].replace(/\D/g, '');
+  if (digits.length < 10 || digits.length > 13) return null;
+  const rest = line.replace(match[0], ' ').trim();
+  // Another field ("price: ..."), not a client.
+  const label = rest.match(/^([a-z][a-z _]{0,20}?)\s*[:=]/i)?.[1]?.toLowerCase();
+  if (label && /^(price|km|kms|year|vin|rc|model|colou?r|interior|fuel|stock)/.test(label)) return null;
+  const name = rest
+    .replace(/\b(client|name|mobile|phone|number|contact|no)\b\s*[:=.-]?/gi, ' ')
+    .replace(/[:=,;|/()+.-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return name ? `${name} ${digits}` : digits;
 }
 
 function titleCase(s: string): string {
@@ -259,17 +280,17 @@ export function confirmQuestion(): Question {
 export function clientQuestion(): Question {
   return {
     ask: { field: 'client', choices: [
-      { id: 'car_client_add', title: 'Add client number' },
+      { id: 'car_client_add', title: 'Add name and number' },
       { id: 'car_client_skip', title: 'Skip' },
     ] },
-    text: '*Client number?*\nStored on this car only. Not posted on the website, Facebook or Instagram.',
+    text: '*Client details?*\nStored on this car only. Not posted on the website, Facebook or Instagram.',
   };
 }
 
 export function clientNumberQuestion(): Question {
   return {
     ask: { field: 'clientNumber', choices: [] },
-    text: '*Type the client number*\n10 digits, with country code if any. Example: 98XXXXXXXX',
+    text: '*Type the client name and number*\nExample: Ramesh 98XXXXXXXX\n\nReply *2* to cancel (car continues without a client).',
   };
 }
 
