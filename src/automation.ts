@@ -679,7 +679,9 @@ export class CarAutomation {
       const title = trim ? [details.year, trim.trim.name].filter(Boolean).join(' ') : carTitle(details);
       // No RC and no VIN, and the dealer said so: post to Facebook / Instagram only (no website listing).
       // Remembered on the pending car: the "no number" text is only in the message that said it.
-      const noNumber = !!held?.noNumber || texts.some((t) => isNoNumberWord(t));
+      // "no number" is an answer to the open RC / VIN question, so it is never "nothing new".
+      const saidNoNumber = texts.some((t) => isNoNumberWord(t));
+      const noNumber = !!held?.noNumber || saidNoNumber;
       const socialOnly = noNumber && !details.registration && !details.vin;
       const missing = missingFields(details, !!trim).filter((f) => !(socialOnly && f === 'vin'));
       // Client number: asked once per car, after the details, before the posting menu. Stored on the
@@ -704,7 +706,7 @@ export class CarAutomation {
       // A car-like message (photo, details, RC, make) during an open question gets the question again;
       // an auto-reply bot's text does not.
       const carLike = imageMessages.length > 0 || texts.some((t) => looksLikeCar('text', t));
-      const nothingNew = !!held && !asked && !answer.any && !(held.ask && carLike) && sameJson(held.details, details) && sameJson(held.photoMessageIds, photoIds);
+      const nothingNew = !!held && !asked && !answer.any && !saidNoNumber && !(held.ask && carLike) && sameJson(held.details, details) && sameJson(held.photoMessageIds, photoIds);
       if (missing.length > 0 && (nothingFound || nothingNew)) {
         await this.store.lshift(batchKey, ids.length);
         for (const id of ids) await this.store.del(keys.message(id));

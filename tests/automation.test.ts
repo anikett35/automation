@@ -977,6 +977,16 @@ describe('conversation flow', () => {
     expect(last().text).not.toContain('*Client:*');
   });
 
+  it('"no number" answers the open RC / VIN question; it is not ignored as nothing new', async () => {
+    const a = make({ askClient: false });
+    await a.onMessage(event('n1', 'image', '📎 Image received'));
+    await say(a, 'n2', 'Ciaz 2014 black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    expect(last().text).toContain('*Send the RC number or the VIN*');
+    await say(a, 'n3', 'no number');
+    expect(last().text).not.toContain('*Send the RC number or the VIN*');
+    expect(last().text).toMatch(/Ready to post|Facebook/);
+  });
+
   it('client: a non-number while typing asks again', async () => {
     const a = make({ askClient: true });
     await a.onMessage(event('n1', 'image', '📎 Image received'));
