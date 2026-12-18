@@ -3,8 +3,9 @@
  *
  * Setup (in the Capital Cars Google account):
  * 1. Create a Google Sheet "Capital Cars - Stock". Leave the first tab empty: this script writes the header.
- * 2. Extensions > Apps Script. Paste this file. Project Settings > Script properties: add SECRET
- *    with a long random value (the same value goes in Render as STOCK_SHEET_SECRET).
+ * 2. Extensions > Apps Script (or a new project at script.google.com with SHEET_ID set). Paste this file, save, select setup and press Run once. It makes
+ *    a random SECRET (Project Settings > Script properties) and prints it in the log: put that
+ *    value in Render as STOCK_SHEET_SECRET.
  * 3. Deploy > New deployment > Web app. Execute as: Me. Who has access: Anyone. Copy the URL
  *    (ends in /exec) into Render as STOCK_SHEET_URL.
  * 4. Share the sheet: General access "Anyone with the link" - Viewer. Wapkit's Inventory reads it.
@@ -13,15 +14,31 @@
  * new rows and updates the row with the same Stock No.
  */
 
+/** The sheet's id (from its URL). Empty = the sheet this script is bound to (Extensions > Apps Script). */
+var SHEET_ID = '';
+
 var HEADERS = ['Stock No', 'Car', 'Make', 'Model', 'Variant', 'Year', 'Fuel', 'Transmission', 'KM', 'Owners', 'Colour', 'Price', 'Status', 'Link', 'Posted On'];
 var FIELDS = ['stockNo', 'car', 'make', 'model', 'variant', 'year', 'fuel', 'transmission', 'km', 'owners', 'colour', 'price', 'status', 'link', 'postedOn'];
+
+/** Run once: creates the shared secret if there is none, and prints it for Render. */
+function setup() {
+  var props = PropertiesService.getScriptProperties();
+  var secret = props.getProperty('SECRET');
+  if (!secret) {
+    secret = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+    props.setProperty('SECRET', secret);
+  }
+  sheet();
+  Logger.log('STOCK_SHEET_SECRET=' + secret);
+}
 
 function reply(data) {
   return ContentService.createTextOutput(JSON.stringify(data)).setMimeType(ContentService.MimeType.JSON);
 }
 
 function sheet() {
-  var tab = SpreadsheetApp.getActiveSpreadsheet().getSheets()[0];
+  var book = SHEET_ID ? SpreadsheetApp.openById(SHEET_ID) : SpreadsheetApp.getActiveSpreadsheet();
+  var tab = book.getSheets()[0];
   if (tab.getLastRow() === 0) {
     tab.appendRow(HEADERS);
     tab.setFrozenRows(1);
