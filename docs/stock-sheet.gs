@@ -17,8 +17,8 @@
 /** The sheet's id (from its URL). Empty = the sheet this script is bound to (Extensions > Apps Script). */
 var SHEET_ID = '';
 
-var HEADERS = ['Stock No', 'Car', 'Make', 'Model', 'Variant', 'Year', 'Fuel', 'Transmission', 'KM', 'Owners', 'Colour', 'Price', 'Status', 'Link', 'Posted On'];
-var FIELDS = ['stockNo', 'car', 'make', 'model', 'variant', 'year', 'fuel', 'transmission', 'km', 'owners', 'colour', 'price', 'status', 'link', 'postedOn'];
+var HEADERS = ['Stock No', 'Car', 'Make', 'Model', 'Variant', 'Year', 'Fuel', 'Transmission', 'KM', 'Owners', 'Colour', 'Price', 'Status', 'Link', 'Posted On', 'Photos'];
+var FIELDS = ['stockNo', 'car', 'make', 'model', 'variant', 'year', 'fuel', 'transmission', 'km', 'owners', 'colour', 'price', 'status', 'link', 'postedOn', 'photos'];
 
 /** Run once: creates the shared secret if there is none, and prints it for Render. */
 function setup() {
@@ -42,6 +42,9 @@ function sheet() {
   if (tab.getLastRow() === 0) {
     tab.appendRow(HEADERS);
     tab.setFrozenRows(1);
+  } else if (tab.getRange(1, HEADERS.length).getValue() !== HEADERS[HEADERS.length - 1]) {
+    // A sheet made before the Photos column: add its header.
+    tab.getRange(1, HEADERS.length).setValue(HEADERS[HEADERS.length - 1]);
   }
   return tab;
 }
@@ -77,6 +80,9 @@ function doPost(e) {
         var current = tab.getRange(at, 1, 1, HEADERS.length).getValues()[0];
         var statusIndex = HEADERS.indexOf('Status');
         if (String(current[statusIndex]).toLowerCase() === 'sold') values[statusIndex] = current[statusIndex];
+        // Keep photos already in the row when the bot sends the car again without them.
+        var photosIndex = HEADERS.indexOf('Photos');
+        if (!values[photosIndex] && current[photosIndex]) values[photosIndex] = current[photosIndex];
         tab.getRange(at, 1, 1, HEADERS.length).setValues([values]);
       } else {
         tab.appendRow(values);

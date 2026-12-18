@@ -33,6 +33,50 @@ export interface StockRow {
   status: 'Available' | 'Sold';
   link?: string | null;
   postedOn: string;
+  /** Photo links, one per line: what Wapkit's AI sends when a customer asks for photos. */
+  photos?: string;
+}
+
+/** Photos per car in the sheet, the same number the old-car import wrote. */
+export const PHOTOS_PER_CAR = 5;
+
+const PHOTO_URL = /https:\/\/app\.dealersip\.com\/PortalImages\/[^"'\s<>)]+/g;
+
+/**
+ * The car's photo links on its website page, best first. Dealersip's upload answers only
+ * {"status":"success"}, so the page is where the public links are (the old-car import read the same).
+ */
+export function photoLinksFromPage(html: string, max = PHOTOS_PER_CAR): string[] {
+  const all = [...new Set((html.match(PHOTO_URL) ?? []).map((u) => u.replace(/&amp;/g, '&')))];
+  const carPhotos = all.filter((u) => /\/stockimages\//i.test(u));
+  return (carPhotos.length ? carPhotos : all).slice(0, max);
+}
+
+/**
+ * Reads the photo links from the car's website page. The page can show the photos a little after
+ * the upload, so it tries again. Never throws: a car without photos is still written to the sheet.
+ */
+export async function listingPhotos(
+  link: string,
+  fetcher: Fetcher = fetch,
+  opts: { attempts?: number; waitMs?: number } = {},
+): Promise<string[]> {
+  const attempts = opts.attempts ?? 3;
+  const waitMs = opts.waitMs ?? 15_000;
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    try {
+      const res = await fetcher(link, { redirect: 'follow', signal: AbortSignal.timeout(20_000) });
+      if (res.ok) {
+        const photos = photoLinksFromPage(await res.text());
+        if (photos.length) return photos;
+      }
+    } catch (error) {
+      log.warn('listing_photos_failed', { link, attempt: i + 1, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  log.warn('listing_photos_none', { link });
+  return [];
 }
 
 export function sheetEnabled(cfg: SheetConfig | undefined): cfg is SheetConfig {

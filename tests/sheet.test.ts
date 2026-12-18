@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { markStockSold, requestWapkitSync, soldCommand, upsertStockRow } from '../src/sheet';
+import { listingPhotos, markStockSold, photoLinksFromPage, requestWapkitSync, soldCommand, upsertStockRow } from '../src/sheet';
 
 const cfg = { url: 'https://script.google.com/macros/s/x/exec', secret: 's3cret', wapkitSyncUrl: 'https://wapkit.example/api/v1/inventory/abc/sync' };
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
@@ -28,6 +28,26 @@ describe('stock sheet', () => {
     const skipped = vi.fn();
     await requestWapkitSync({ ...cfg, wapkitSyncUrl: '' }, 'key', skipped as never);
     expect(skipped).not.toHaveBeenCalled();
+  });
+
+  it('takes the full-size car photos from the website page, not thumbnails or logos', () => {
+    const img = (folder: string, n: number) => `https://app.dealersip.com/PortalImages/OrooFiles/${folder}/cjf-${n}.jpg`;
+    const html = [
+      `<img src="https://app.dealersip.com/PortalImages/OrooFiles/logo.png">`,
+      ...[1, 2, 3, 4, 5, 6].map((n) => `<a href="${img('stockimages', n)}"><img src="${img('thumbnails', n)}"></a>`),
+      `<img src="${img('stockimages', 1)}">`,
+    ].join('\n');
+    expect(photoLinksFromPage(html)).toEqual([1, 2, 3, 4, 5].map((n) => img('stockimages', n)));
+    expect(photoLinksFromPage('<html>no photos</html>')).toEqual([]);
+  });
+
+  it('tries the page again when the photos are not on it yet, and never throws', async () => {
+    const photo = 'https://app.dealersip.com/PortalImages/OrooFiles/stockimages/cjf-1.jpg';
+    const pages = [new Response('<html></html>'), new Response(`<img src="${photo}">`)];
+    const fetcher = vi.fn(async () => pages.shift()!);
+    expect(await listingPhotos('https://capitalcars.in/VehicleDetail/A/B/stock-1', fetcher as never, { waitMs: 0 })).toEqual([photo]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(await listingPhotos('https://x', (async () => { throw new Error('down'); }) as never, { attempts: 2, waitMs: 0 })).toEqual([]);
   });
 
   it('reads "sold <stock no>" and nothing else', () => {

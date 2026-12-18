@@ -34,7 +34,7 @@ import type { Channels } from './conversation';
 import { cacheGet, cachePut, LINK_TTL_MS, newPhotoId, type Photo, type PhotoKind } from './media-store';
 import { storyCaption } from './story';
 import { toInstagramJpeg } from './instagram-image';
-import { markStockSold, requestWapkitSync, sheetEnabled, soldCommand, upsertStockRow, type StockRow } from './sheet';
+import { listingPhotos, markStockSold, requestWapkitSync, sheetEnabled, soldCommand, upsertStockRow, type StockRow } from './sheet';
 import {
   ASK_ORDER, changeQuestion, clientNumberQuestion, clientQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
   type Ask, type Choice, type Question,
@@ -141,7 +141,9 @@ export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
     async makePost(payload) { await sendToMake(cfg.make, payload); },
     ...(sheetEnabled(cfg.sheet) ? {
       async stockRow(row: StockRow) {
-        await upsertStockRow(cfg.sheet, row);
+        // The website page has the public photo links; the AI sends them when a customer asks.
+        const photos = row.link && !row.photos ? await listingPhotos(row.link) : [];
+        await upsertStockRow(cfg.sheet, photos.length ? { ...row, photos: photos.join('\n') } : row);
         await requestWapkitSync(cfg.sheet, cfg.wapkit.apiKey);
       },
       async markSold(stockNo: string) {
