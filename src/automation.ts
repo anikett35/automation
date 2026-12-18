@@ -34,6 +34,7 @@ import type { Channels } from './conversation';
 import { cacheGet, cachePut, LINK_TTL_MS, newPhotoId, type Photo, type PhotoKind } from './media-store';
 import { storyCaption } from './story';
 import { toInstagramJpeg } from './instagram-image';
+import { markStockSold, requestWapkitSync, sheetEnabled, soldCommand, upsertStockRow, type StockRow } from './sheet';
 import {
   ASK_ORDER, changeQuestion, clientNumberQuestion, clientQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
   type Ask, type Choice, type Question,
@@ -101,6 +102,10 @@ export interface Deps {
   /** Posts the car to the Facebook Page (see facebook.ts). Left out in tests. */
   /** Sends the car to Make.com, which posts it to Facebook. */
   makePost?(payload: MakePayload): Promise<void>;
+  /** Adds or updates the car in the stock sheet that Wapkit's AI reads. Left out in tests = off. */
+  stockRow?(row: StockRow): Promise<void>;
+  /** Sets a car to Sold in the stock sheet; the car's name, or null when the stock number is unknown. */
+  markSold?(stockNo: string): Promise<string | null>;
 }
 
 export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
@@ -134,6 +139,26 @@ export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
     },
     now: () => Date.now(),
     async makePost(payload) { await sendToMake(cfg.make, payload); },
+    ...(sheetEnabled(cfg.sheet) ? {
+      async stockRow(row: StockRow) {
+        await upsertStockRow(cfg.sheet, row);
+        await requestWapkitSync(cfg.sheet, cfg.wapkit.apiKey);
+      },
+      async markSold(stockNo: string) {
+        const car = await markStockSold(cfg.sheet, stockNo);
+        if (car) await requestWapkitSync(cfg.sheet, cfg.wapkit.apiKey);
+        return car;
+      },
+    } : {}),
+  };
+}
+
+/** The car as a stock-sheet row. */
+export function stockRowFor(details: CarDetails, carName: string, stockNo: string, link: string | null, postedOn: string): StockRow {
+  return {
+    stockNo, car: [details.year, carName].filter(Boolean).join(' '), make: details.make, model: details.model, variant: details.variant,
+    year: details.year, fuel: details.fuel, transmission: details.transmission, km: details.kilometers, owners: details.owners,
+    colour: details.exteriorColor, price: details.price, status: 'Available', link, postedOn,
   };
 }
 
@@ -195,7 +220,7 @@ export class CarAutomation {
   // ── Intake ────────────────────────────────────────────────────────────────────────────
 
   /** Handles one verified message.received event. Returns what happened (for logs/tests). */
-  async onMessage(event: MessageReceivedEvent): Promise<'ignored' | 'queued' | 'done' | 'cancelled'> {
+  async onMessage(event: MessageReceivedEvent): Promise<'ignored' | 'queued' | 'done' | 'cancelled' | 'sold'> {
     const { message, lead } = event.data;
     const sender: Sender = { botPhoneId: lead.botPhoneId ?? '', from: normalizePhone(lead.phoneNumber), leadId: lead.id };
     if (message.direction && message.direction !== 'INBOUND') {
@@ -209,6 +234,11 @@ export class CarAutomation {
 
     // Tapped buttons / list rows arrive as "[Button Clicked: id | title]".
     const text = TEXT_TYPES.has(message.type) ? message.content ?? '' : '';
+    const soldStock = soldCommand(text);
+    if (soldStock) {
+      await this.markSold(sender, soldStock);
+      return 'sold';
+    }
     if (isCancelWord(text)) {
       await this.store.del(keys.batch(sender.botPhoneId, sender.from), keys.pending(sender.botPhoneId, sender.from));
       await this.store.srem(keys.active, senderId(sender));
@@ -367,6 +397,34 @@ export class CarAutomation {
     if (alive && !this.sessionAlive) log.info('session_restored');
     this.sessionAlive = alive;
     return alive;
+  }
+
+  /** Writes the car to the stock sheet. Never throws: the listing is already done; the dealer is told if it failed. */
+  private async recordStock(sender: Sender, row: StockRow): Promise<void> {
+    if (!this.deps.stockRow) return;
+    try {
+      await this.deps.stockRow(row);
+      log.info('stock_sheet_updated', { stockNo: row.stockNo });
+    } catch (error) {
+      log.error('stock_sheet_failed', { stockNo: row.stockNo, error: error instanceof Error ? error.message : String(error) });
+      await this.deps.reply(sender, `*Stock sheet:* not updated for ${row.stockNo}. Add it by hand so the WhatsApp assistant knows this car.`).catch(() => {});
+    }
+  }
+
+  /** "sold W251218001": the car leaves the stock sheet's Available list, so the assistant stops offering it. */
+  private async markSold(sender: Sender, stockNo: string): Promise<void> {
+    if (!this.deps.markSold) {
+      await this.deps.reply(sender, '*Sold:* the stock sheet is not connected yet.').catch(() => {});
+      return;
+    }
+    try {
+      const car = await this.deps.markSold(stockNo);
+      await this.deps.reply(sender, car ? `*Marked sold:* ${car} (${stockNo}).` : `*Not found:* no car with stock number ${stockNo} in the stock sheet.`);
+      log.info('stock_marked_sold', { stockNo, found: Boolean(car) });
+    } catch (error) {
+      log.error('stock_sold_failed', { stockNo, error: error instanceof Error ? error.message : String(error) });
+      await this.deps.reply(sender, `*Sold:* could not update ${stockNo} now. Try again in a minute.`).catch(() => {});
+    }
   }
 
   /**
@@ -797,6 +855,7 @@ export class CarAutomation {
         const socialNote = await this.postSocial(caption, socialPhotos, null, stockNumber, answer.channels ?? { facebook: true, instagram: true }, senderId(sender));
         await this.deps.reply(sender, `*${title}*\n*Not listed on the website* (no RC or VIN).${client ? `\n*Client:* ${client}` : ''}\n${socialNote ?? ''}`);
         await this.sendStoryCard(sender, details, trim?.trim.name ?? carTitle(details), socialPhotos, socialNote);
+        await this.recordStock(sender, stockRowFor(details, trim?.trim.name ?? carTitle(details), stockNumber, null, day.iso));
         log.info('social_only_posted', { leadId, photos: socialPhotos.length });
         return;
       }
@@ -888,6 +947,7 @@ export class CarAutomation {
         notes: [...notes.filter((n) => !n.startsWith('*From RC')), ...(socialNote ? [socialNote] : [])],
       }));
       await this.sendStoryCard(sender, details, trim!.trim.name, fbPhotos, socialNote);
+      await this.recordStock(sender, stockRowFor(details, trim!.trim.name, stockNumber, link, day.iso));
       log.info('listed', { leadId, pid, trimId: trim!.trim.id, photos: uploaded });
     } catch (error) {
       if (error instanceof DealersipSessionExpiredError) {

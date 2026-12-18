@@ -295,6 +295,40 @@ describe('automation', () => {
     expect(await store.get(keys.pending(BOT, DEALER))).toBeNull();
   });
 
+  it('writes a posted car to the stock sheet, and tells the dealer when the sheet fails', async () => {
+    const rows: unknown[] = [];
+    const card = { details: { make: 'Maruti Suzuki', model: 'Ciaz', variant: 'ZXI', year: 2014, exteriorColor: 'Black', fuel: 'Petrol' }, carPhotoIndexes: [1] };
+    const a = new CarAutomation(cfg(), store, deps(card, { stockRow: async (row) => { rows.push(row); } }));
+    for (const id of ['card', 'p1']) await a.onMessage(event(id, 'image', '📎 Image received'));
+    await a.onMessage(event('t1', 'text', 'km: 66K\nprice: 4.5 lakh\nvin: MA3ERLF1S00123456\ninterior: Beige'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(rows).toEqual([expect.objectContaining({
+      stockNo: 'W261123001', car: '2014 Maruti Suzuki Ciaz ZXI BSIV', price: 450000, km: 66000, fuel: 'Petrol', status: 'Available',
+      link: 'https://capitalcars.in/VehicleDetail/Maruti-Suzuki/Ciaz/stock-501', postedOn: '2026-11-23',
+    })]);
+
+    replies = [];
+    const b = new CarAutomation(cfg(), store, deps(card, { stockRow: async () => { throw new Error('Wrong secret'); } }));
+    for (const id of ['card2', 'p2']) await b.onMessage(event(id, 'image', '📎 Image received'));
+    await b.onMessage(event('t2', 'text', 'km: 50K\nprice: 5 lakh\nvin: MA3ERLF1S00999999\ninterior: Beige'));
+    b.stop();
+    await b.processBatch(sender);
+    expect(replies.some((r) => r.includes('*Car listed on the website*'))).toBe(true);
+    expect(replies.some((r) => r.includes('*Stock sheet:* not updated'))).toBe(true);
+  });
+
+  it('"sold <stock no>" marks the car sold in the stock sheet', async () => {
+    const sold: string[] = [];
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }, { markSold: async (no) => { sold.push(no); return no === 'W261123001' ? '2014 Ciaz' : null; } }));
+    expect(await a.onMessage(event('s1', 'text', 'sold w261123001'))).toBe('sold');
+    expect(await a.onMessage(event('s2', 'text', 'sold W999'))).toBe('sold');
+    a.stop();
+    expect(sold).toEqual(['W261123001', 'W999']);
+    expect(replies).toEqual(['*Marked sold:* 2014 Ciaz (W261123001).', '*Not found:* no car with stock number W999 in the stock sheet.']);
+    expect(await store.lrange(keys.batch(BOT, DEALER))).toEqual([]);
+  });
+
   it('sends Make photo links only; they still serve from Wapkit after a restart, and no photo is stored', async () => {
     const card = { details: { make: 'Maruti Suzuki', model: 'Ciaz', variant: 'ZXI', year: 2014, exteriorColor: 'Black' }, carPhotoIndexes: [0, 1] };
     const social = cfg({ make: { webhookUrl: 'https://hook.example/x', webhookUrlInstagram: '', apiKey: 'K' }, mediaBaseUrl: 'https://bot.example' });

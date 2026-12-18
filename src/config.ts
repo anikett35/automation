@@ -59,6 +59,8 @@ export interface Config {
   /** Approved WhatsApp template for the login alert when the 24-hour window is closed; its one
    *  variable {{1}} is the login link. Empty = only a plain text alert (fails outside the window). */
   alertTemplate: { name: string; language: string };
+  /** Capital Cars stock sheet (STOCK_SHEET_URL, STOCK_SHEET_SECRET, WAPKIT_INVENTORY_SYNC_URL). Empty url = off. */
+  sheet: { url: string; secret: string; wapkitSyncUrl: string };
   /** This service's address as reachable from a phone, for the login link. Empty = no link. */
   publicUrl: string;
   /** Run the login-link Chrome without a window (Dealersip's captcha may refuse it). */
@@ -138,6 +140,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     maxPhotos: Math.min(int(env.MAX_PHOTOS, 10), 20),
     alertTo: normalizePhone(env.ALERT_TO),
     alertTemplate: { name: env.ALERT_TEMPLATE ?? '', language: env.ALERT_TEMPLATE_LANGUAGE || 'en' },
+    sheet: { url: (env.STOCK_SHEET_URL ?? '').trim(), secret: (env.STOCK_SHEET_SECRET ?? '').trim(), wapkitSyncUrl: (env.WAPKIT_INVENTORY_SYNC_URL ?? '').trim() },
     publicUrl: (env.PUBLIC_URL ?? '').replace(/\/+$/, ''),
     loginBrowserHeadless: env.LOGIN_BROWSER_HEADLESS === '1' || env.LOGIN_BROWSER_HEADLESS === 'true',
     redisUrl: env.REDIS_URL ?? '',

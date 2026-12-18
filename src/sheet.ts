@@ -1,0 +1,86 @@
+// Stock sheet: every car the bot posts becomes a row in the Capital Cars Google Sheet. Wapkit's
+// Inventory reads that sheet, so its AI agent can answer customers about the cars in stock.
+//
+// The sheet is written through a small Apps Script web app bound to it (docs/stock-sheet.gs): this
+// service POSTs JSON with a shared secret; the script adds or updates the row by Stock No. No
+// Google Cloud project or service account is needed.
+
+import { log } from './log';
+
+export interface SheetConfig {
+  /** The Apps Script web app URL (STOCK_SHEET_URL). Empty = off. */
+  url: string;
+  /** Shared secret checked by the script (STOCK_SHEET_SECRET). */
+  secret: string;
+  /** Optional: Wapkit "sync now" for the Inventory list, so a new car is known within a minute. */
+  wapkitSyncUrl?: string;
+}
+
+/** One car as a sheet row. Column names match what Wapkit's Inventory import understands. */
+export interface StockRow {
+  stockNo: string;
+  car: string;
+  make?: string;
+  model?: string;
+  variant?: string;
+  year?: number;
+  fuel?: string;
+  transmission?: string;
+  km?: number;
+  owners?: string;
+  colour?: string;
+  price?: number;
+  status: 'Available' | 'Sold';
+  link?: string | null;
+  postedOn: string;
+}
+
+export function sheetEnabled(cfg: SheetConfig | undefined): cfg is SheetConfig {
+  return Boolean(cfg?.url && cfg.secret);
+}
+
+type Fetcher = typeof fetch;
+
+async function call(cfg: SheetConfig, body: Record<string, unknown>, fetcher: Fetcher): Promise<Record<string, unknown>> {
+  // Apps Script answers a POST with a redirect to the result; fetch follows it.
+  const res = await fetcher(cfg.url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ secret: cfg.secret, ...body }),
+    redirect: 'follow',
+    signal: AbortSignal.timeout(20_000),
+  });
+  const text = await res.text();
+  let data: Record<string, unknown> = {};
+  try { data = JSON.parse(text) as Record<string, unknown>; } catch { /* an HTML error page */ }
+  if (!res.ok || data.ok !== true) throw new Error(typeof data.error === 'string' ? data.error : `Sheet answered ${res.status}`);
+  return data;
+}
+
+/** Adds or updates the car's row. */
+export async function upsertStockRow(cfg: SheetConfig, row: StockRow, fetcher: Fetcher = fetch): Promise<void> {
+  await call(cfg, { action: 'upsert', row }, fetcher);
+}
+
+/** Sets the row's Status to Sold. Returns the car's name, or null when the stock number is not in the sheet. */
+export async function markStockSold(cfg: SheetConfig, stockNo: string, fetcher: Fetcher = fetch): Promise<string | null> {
+  const data = await call(cfg, { action: 'sold', stockNo }, fetcher);
+  return data.found === true ? String(data.car ?? stockNo) : null;
+}
+
+/** Asks Wapkit to read the sheet now. Never throws: the hourly sync still catches up. */
+export async function requestWapkitSync(cfg: SheetConfig, apiKey: string, fetcher: Fetcher = fetch): Promise<void> {
+  if (!cfg.wapkitSyncUrl || !apiKey) return;
+  try {
+    const res = await fetcher(cfg.wapkitSyncUrl, { method: 'POST', headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(30_000) });
+    if (!res.ok) log.warn('wapkit_sync_failed', { status: res.status });
+  } catch (error) {
+    log.warn('wapkit_sync_failed', { error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/** "sold W251218001" from a dealer: the stock number, or null for any other message. */
+export function soldCommand(text: string): string | null {
+  const match = text.trim().match(/^sold\s*[:\-]?\s*([A-Za-z0-9]{4,20})$/i);
+  return match ? match[1].toUpperCase() : null;
+}
