@@ -742,7 +742,8 @@ export class CarAutomation {
       // "no number" is an answer to the open RC / VIN question, so it is never "nothing new".
       const saidNoNumber = texts.some((t) => isNoNumberWord(t));
       const noNumber = !!held?.noNumber || saidNoNumber;
-      const socialOnly = noNumber && !details.registration && !details.vin;
+      // "no number" = no VIN. An RC typed without a VIN (RC service down) still goes to Facebook / Instagram only.
+      const socialOnly = noNumber && !details.vin;
       const missing = missingFields(details, !!trim).filter((f) => !(socialOnly && f === 'vin'));
       // Client number: asked once per car, after the details, before the posting menu. Stored on the
       // car (Dealersip note, completion message). Never posted to website / Facebook / Instagram.
