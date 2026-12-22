@@ -51,8 +51,8 @@ export function parseIndianNumber(value: unknown): number | undefined {
 }
 
 const KEY_ALIASES: Record<string, keyof CarDetails> = {
-  make: 'make', brand: 'make',
-  model: 'model',
+  make: 'make', brand: 'make', car_make: 'make',
+  model: 'model', car_model: 'model',
   variant: 'variant', trim: 'variant', version: 'variant',
   fuel: 'fuel',
   transmission: 'transmission', gear: 'transmission',
@@ -69,11 +69,11 @@ const KEY_ALIASES: Record<string, keyof CarDetails> = {
   notes: 'notes', features: 'notes',
 };
 
-/** Reads "key: value" lines. Unknown keys are ignored. */
+/** Reads "key: value" lines. Accepts ":", "=", "–", "—" or "-" as separator, and a leading bullet. Unknown keys are ignored. */
 export function parseKeyValueText(text: string): CarDetails {
   const out: CarDetails = {};
   for (const line of String(text ?? '').split(/\r?\n/)) {
-    const m = line.match(/^\s*([a-zA-Z][a-zA-Z _]{0,20}?)\s*[:=]\s*(.+?)\s*$/);
+    const m = line.match(/^[\s▪•●◦*·\-]*([a-zA-Z][a-zA-Z _]{0,20}?)\s*[:=–—-]\s*(.+?)\s*$/);
     if (!m) continue;
     const key = KEY_ALIASES[m[1].trim().toLowerCase().replace(/\s+/g, '_')];
     if (!key) continue;

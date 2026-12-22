@@ -116,6 +116,10 @@ describe('parse', () => {
     expect(parseKeyValueText('Price: 6.5 lakh\nkm: 58K\nvin: ma3 erlf1s00123456\nyear: 2014 model\ncolour: Black\nfoo: bar'))
       .toEqual({ price: 650000, kilometers: 58000, vin: 'MA3ERLF1S00123456', year: 2014, exteriorColor: 'Black' });
   });
+  it('reads the dealer card format: bullets, dash separators, CAR MODEL', () => {
+    expect(parseKeyValueText('▪ CAR MODEL – E-Class 220\n▪ YEAR – 2016\n▪ COLOUR – Black\n▪ KM – 1,20,000\n▪ NUMBER - MH40AR 6737'))
+      .toEqual({ model: 'E-Class 220', year: 2016, exteriorColor: 'Black', kilometers: 120000, registration: 'MH40AR 6737' });
+  });
   it('later sources win; empty values never overwrite', () => {
     expect(mergeDetails({ price: 1, model: 'A' }, { price: 2 }, { model: '' })).toEqual({ price: 2, model: 'A' });
   });
