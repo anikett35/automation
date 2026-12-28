@@ -168,6 +168,13 @@ export function isDoneWord(text: string): boolean {
   return /^\s*(done|post|list|upload|ok done)\s*[.!]*\s*$/i.test(text);
 }
 
+export function isGreetingWord(text: string): boolean {
+  return /^\s*(hi+|hello|hey|hii+|helo|start|menu|namaste|namaskar)\s*[.!]*\s*$/i.test(text);
+}
+
+/** How long the Sell / Buy choice is remembered. */
+const MODE_TTL_MS = 2 * 60 * 60_000;
+
 export function isCancelWord(text: string): boolean {
   return /^\s*(cancel|stop listing|discard)\s*[.!]*\s*$/i.test(text);
 }
@@ -222,7 +229,7 @@ export class CarAutomation {
   // ── Intake ────────────────────────────────────────────────────────────────────────────
 
   /** Handles one verified message.received event. Returns what happened (for logs/tests). */
-  async onMessage(event: MessageReceivedEvent): Promise<'ignored' | 'queued' | 'done' | 'cancelled' | 'sold'> {
+  async onMessage(event: MessageReceivedEvent): Promise<'ignored' | 'queued' | 'done' | 'cancelled' | 'sold' | 'menu'> {
     const { message, lead } = event.data;
     const sender: Sender = { botPhoneId: lead.botPhoneId ?? '', from: normalizePhone(lead.phoneNumber), leadId: lead.id };
     if (message.direction && message.direction !== 'INBOUND') {
@@ -242,13 +249,46 @@ export class CarAutomation {
       return 'sold';
     }
     if (isCancelWord(text)) {
-      await this.store.del(keys.batch(sender.botPhoneId, sender.from), keys.pending(sender.botPhoneId, sender.from));
+      await this.store.del(keys.batch(sender.botPhoneId, sender.from), keys.pending(sender.botPhoneId, sender.from), keys.mode(sender.botPhoneId, sender.from));
       await this.store.srem(keys.active, senderId(sender));
       await this.deps.reply(sender, replies.cancelled()).catch((e) => log.warn('reply_failed', { error: e }));
       log.info('batch_cancelled', { leadId: sender.leadId });
       return 'cancelled';
     }
 
+    // Menu: with no car open, the dealer first chooses Sell (car posting) or Buy (buyer done reply).
+    const modeKey = keys.mode(sender.botPhoneId, sender.from);
+    const carOpen = !!(await this.store.get(keys.pending(sender.botPhoneId, sender.from))) ||
+      (await this.store.lrange(keys.batch(sender.botPhoneId, sender.from))).length > 0;
+    if (!carOpen && !isDoneWord(text)) {
+      const mode = await this.store.get(modeKey);
+      if (mode === 'menu') {
+        if (/^\s*(1|sell)\s*[.!]*\s*$/i.test(text)) {
+          await this.store.set(modeKey, 'sell', { ttlMs: MODE_TTL_MS });
+          await this.deps.reply(sender, replies.sellStart()).catch((e) => log.warn('reply_failed', { error: e }));
+          return 'menu';
+        }
+        if (/^\s*(2|buy)\s*[.!]*\s*$/i.test(text)) {
+          await this.store.del(modeKey);
+          await this.deps.reply(sender, replies.buyDone()).catch((e) => log.warn('reply_failed', { error: e }));
+          return 'menu';
+        }
+        // "hi" again: show the menu once more. Any other text: silent, so an auto-reply bot cannot loop with us.
+        if (isGreetingWord(text)) await this.deps.reply(sender, replies.menu()).catch((e) => log.warn('reply_failed', { error: e }));
+        return 'ignored';
+      }
+      if (mode !== 'sell' || isGreetingWord(text)) {
+        if (mode !== 'sell' && looksLikeCar(message.type, text)) {
+          await this.store.set(modeKey, 'sell', { ttlMs: MODE_TTL_MS }); // a car sent without the menu goes straight in
+        } else if (isGreetingWord(text)) {
+          await this.store.set(modeKey, 'menu', { ttlMs: MODE_TTL_MS });
+          await this.deps.reply(sender, replies.menu()).catch((e) => log.warn('reply_failed', { error: e }));
+          return 'menu';
+        } else {
+          return 'ignored'; // other text before "hi": silent (auto-reply bots get no answer)
+        }
+      }
+    }
     await this.store.sadd(keys.active, senderId(sender));
     await this.store.set(keys.last(sender.botPhoneId, sender.from), String(this.deps.now()), { ttlMs: BATCH_TTL_MS });
     const ackKey = keys.acked(sender.botPhoneId, sender.from);
@@ -859,6 +899,7 @@ export class CarAutomation {
         await this.deps.reply(sender, `*${title}*\n*Not listed on the website* (no RC or VIN).${client ? `\n*Client:* ${client}` : ''}\n${socialNote ?? ''}`);
         await this.sendStoryCard(sender, details, trim?.trim.name ?? carTitle(details), socialPhotos, socialNote);
         await this.recordStock(sender, stockRowFor(details, trim?.trim.name ?? carTitle(details), stockNumber, null, day.iso));
+        await this.store.del(keys.mode(sender.botPhoneId, sender.from)); // car posted: next message shows the menu
         log.info('social_only_posted', { leadId, photos: socialPhotos.length });
         return;
       }
@@ -951,6 +992,7 @@ export class CarAutomation {
       }));
       await this.sendStoryCard(sender, details, trim!.trim.name, fbPhotos, socialNote);
       await this.recordStock(sender, stockRowFor(details, trim!.trim.name, stockNumber, link, day.iso));
+      await this.store.del(keys.mode(sender.botPhoneId, sender.from)); // car posted: next message shows the menu
       log.info('listed', { leadId, pid, trimId: trim!.trim.id, photos: uploaded });
     } catch (error) {
       if (error instanceof DealersipSessionExpiredError) {

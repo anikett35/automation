@@ -138,6 +138,8 @@ export const keys = {
   last: (bot: string, from: string) => `last:${bot}:${from}`,
   pending: (bot: string, from: string) => `pending:${bot}:${from}`,
   lock: (bot: string, from: string) => `lock:${bot}:${from}`,
+  /** Menu choice of a sender: "menu" (asked Sell / Buy), "sell" (car posting on). Cleared when a car is posted. */
+  mode: (bot: string, from: string) => `mode:${bot}:${from}`,
   /** Senders with an open batch or a car waiting for details: "bot|from|leadId". */
   active: 'active',
   /** Senders whose batch waits for a Dealersip login. */

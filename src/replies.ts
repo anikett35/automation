@@ -88,6 +88,19 @@ export function nothingReceived(): string {
   return '*Nothing new to check.*\nIf your car got no reply, send its photos and details again, then *done*.';
 }
 
+/** First message from the dealer: sell or buy. */
+export function menu(): string {
+  return '*Capital Cars*\nWhat do you want to do?\n\n*1* Sell a car\n*2* Buy a car\n\nReply with 1 or 2.';
+}
+
+export function sellStart(): string {
+  return '*Sell a car*\nSend the photos and details of the car, then send *done*.\nTo drop this car, send *cancel*.';
+}
+
+export function buyDone(): string {
+  return '*Done.*\nWe have noted that you want to buy a car. Our team will contact you.\nSend *hi* to start again.';
+}
+
 export function cancelled(): string {
   return '*Cancelled*\n\nThis car was dropped. Send the next car any time.';
 }

@@ -1026,6 +1026,22 @@ describe('conversation flow', () => {
     expect(last().text).toMatch(/Ready to post|Facebook/);
   });
 
+  it('"hi" shows Sell / Buy; 1 starts car posting, 2 gives the buy reply, hi shows the menu again', async () => {
+    const a = make({ askClient: false });
+    await say(a, 'm1', 'hi');
+    expect(last().text).toContain('*1* Sell a car');
+    expect(last().text).toContain('*2* Buy a car');
+    await say(a, 'm2', '2');
+    expect(last().text).toContain('*Done.*');
+    await say(a, 'm3', 'hi');
+    expect(last().text).toContain('*1* Sell a car');
+    await say(a, 'm4', '1');
+    expect(last().text).toContain('*Sell a car*');
+    await a.onMessage(event('m5', 'image', '📎 Image received'));
+    await say(a, 'm6', 'Ciaz 2014 black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige\nvin: MA3ERLF1S00777777');
+    expect(last().text).not.toContain('*1* Sell a car');
+  });
+
   it('client: a non-number while typing asks again', async () => {
     const a = make({ askClient: true });
     await a.onMessage(event('n1', 'image', '📎 Image received'));
