@@ -34,7 +34,7 @@ import type { Channels } from './conversation';
 import { cacheGet, cachePut, LINK_TTL_MS, newPhotoId, type Photo, type PhotoKind } from './media-store';
 import { storyCaption } from './story';
 import { toInstagramJpeg } from './instagram-image';
-import { listingPhotos, markStockSold, requestWapkitSync, sheetEnabled, soldCommand, upsertStockRow, type StockRow } from './sheet';
+import { savePhotos, type StockPhoto, listingPhotos, markStockSold, requestWapkitSync, sheetEnabled, soldCommand, upsertStockRow, type StockRow } from './sheet';
 import {
   ASK_ORDER, changeQuestion, clientNumberQuestion, clientQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
   type Ask, type Choice, type Question,
@@ -105,7 +105,8 @@ export interface Deps {
   /** Sends the car to Make.com, which posts it to Facebook. */
   makePost?(payload: MakePayload): Promise<void>;
   /** Adds or updates the car in the stock sheet that Wapkit's AI reads. Left out in tests = off. */
-  stockRow?(row: StockRow): Promise<void>;
+  /** `photos`: the dealer's own photos, for a car that has no website page to take links from. */
+  stockRow?(row: StockRow, photos?: StockPhoto[]): Promise<void>;
   /** Sets a car to Sold in the stock sheet; the car's name, or null when the stock number is unknown. */
   markSold?(stockNo: string): Promise<string | null>;
 }
@@ -143,9 +144,11 @@ export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
     now: () => Date.now(),
     async makePost(payload) { await sendToMake(cfg.make, payload); },
     ...(sheetEnabled(cfg.sheet) ? {
-      async stockRow(row: StockRow) {
+      async stockRow(row: StockRow, own: StockPhoto[] = []) {
         // The website page has the public photo links; the AI sends them when a customer asks.
-        const photos = row.link && !row.photos ? await listingPhotos(row.link) : [];
+        // A car that is not on the website gets links to its own photos, saved in Google Drive.
+        let photos = row.link && !row.photos ? await listingPhotos(row.link) : [];
+        if (!photos.length && !row.photos && own.length) photos = await savePhotos(cfg.sheet, row.stockNo, own);
         await upsertStockRow(cfg.sheet, photos.length ? { ...row, photos: photos.join('\n') } : row);
         await requestWapkitSync(cfg.sheet, cfg.wapkit.apiKey);
       },
@@ -488,10 +491,10 @@ export class CarAutomation {
   }
 
   /** Writes the car to the stock sheet. Never throws: the listing is already done; the dealer is told if it failed. */
-  private async recordStock(sender: Sender, row: StockRow): Promise<void> {
+  private async recordStock(sender: Sender, row: StockRow, photos: StockPhoto[] = []): Promise<void> {
     if (!this.deps.stockRow) return;
     try {
-      await this.deps.stockRow(row);
+      await this.deps.stockRow(row, photos);
       log.info('stock_sheet_updated', { stockNo: row.stockNo });
     } catch (error) {
       log.error('stock_sheet_failed', { stockNo: row.stockNo, error: error instanceof Error ? error.message : String(error) });
@@ -944,7 +947,7 @@ export class CarAutomation {
         const socialNote = await this.postSocial(caption, socialPhotos, null, stockNumber, answer.channels ?? { facebook: true, instagram: true }, senderId(sender));
         await this.deps.reply(sender, `*${title}*\n*Not listed on the website* (no RC or VIN).${client ? `\n*Client:* ${client}` : ''}\n${socialNote ?? ''}`);
         await this.sendStoryCard(sender, details, trim?.trim.name ?? carTitle(details), socialPhotos, socialNote);
-        await this.recordStock(sender, stockRowFor(details, trim?.trim.name ?? carTitle(details), stockNumber, null, day.iso));
+        await this.recordStock(sender, stockRowFor(details, trim?.trim.name ?? carTitle(details), stockNumber, null, day.iso), socialPhotos);
         await this.store.del(keys.mode(sender.botPhoneId, sender.from)); // car posted: next message shows the menu
         log.info('social_only_posted', { leadId, photos: socialPhotos.length });
         return;

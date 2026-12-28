@@ -79,6 +79,36 @@ export async function listingPhotos(
   return [];
 }
 
+/** A photo as the dealer sent it. */
+export interface StockPhoto {
+  bytes: Uint8Array;
+  mimeType: string;
+}
+
+/**
+ * Saves the photos of a car that has no website page in the Google Drive of the stock sheet's
+ * account, and returns their public links. WhatsApp keeps a received photo for about 30 days only,
+ * so a link to it would stop working while the car is still for sale. Never throws: a car without
+ * photos is still written to the sheet.
+ */
+export async function savePhotos(cfg: SheetConfig, stockNo: string, photos: StockPhoto[], fetcher: Fetcher = fetch): Promise<string[]> {
+  const links: string[] = [];
+  for (const [index, photo] of photos.slice(0, PHOTOS_PER_CAR).entries()) {
+    try {
+      const mimeType = photo.mimeType.split(';')[0].trim().toLowerCase();
+      const data = await call(cfg, {
+        action: 'photo', name: `${stockNo}-${index + 1}.${mimeType === 'image/png' ? 'png' : 'jpg'}`, mimeType, data: Buffer.from(photo.bytes).toString('base64'),
+      }, fetcher);
+      if (typeof data.url === 'string' && data.url.startsWith('https://')) links.push(data.url);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log.warn('stock_photo_failed', { stockNo, photo: index + 1, error: message });
+      if (message === 'Unknown action') break; // the deployed script is older than the photo action
+    }
+  }
+  return links;
+}
+
 export function sheetEnabled(cfg: SheetConfig | undefined): cfg is SheetConfig {
   return Boolean(cfg?.url && cfg.secret);
 }

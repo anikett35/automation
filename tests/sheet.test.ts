@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { listingPhotos, markStockSold, photoLinksFromPage, requestWapkitSync, soldCommand, upsertStockRow } from '../src/sheet';
+import { listingPhotos, markStockSold, photoLinksFromPage, requestWapkitSync, savePhotos, soldCommand, upsertStockRow } from '../src/sheet';
 
 const cfg = { url: 'https://script.google.com/macros/s/x/exec', secret: 's3cret', wapkitSyncUrl: 'https://wapkit.example/api/v1/inventory/abc/sync' };
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
@@ -48,6 +48,23 @@ describe('stock sheet', () => {
     expect(await listingPhotos('https://capitalcars.in/VehicleDetail/A/B/stock-1', fetcher as never, { waitMs: 0 })).toEqual([photo]);
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(await listingPhotos('https://x', (async () => { throw new Error('down'); }) as never, { attempts: 2, waitMs: 0 })).toEqual([]);
+  });
+
+  it('saves up to five of the dealer photos and keeps the links that worked', async () => {
+    const photo = { bytes: new Uint8Array([1, 2, 3]), mimeType: 'image/jpeg; charset=binary' };
+    let n = 0;
+    const fetcher = vi.fn(async () => (++n === 2 ? json({}, 500) : json({ ok: true, url: `https://lh3.googleusercontent.com/d/p${n}` })));
+    expect(await savePhotos(cfg, 'NONUM1', Array(7).fill(photo), fetcher as never)).toEqual([1, 3, 4, 5].map((i) => `https://lh3.googleusercontent.com/d/p${i}`));
+    expect(fetcher).toHaveBeenCalledTimes(5);
+    const body = JSON.parse(String((fetcher.mock.calls[0] as unknown as [string, RequestInit])[1].body));
+    expect(body).toEqual({ secret: 's3cret', action: 'photo', name: 'NONUM1-1.jpg', mimeType: 'image/jpeg', data: 'AQID' });
+  });
+
+  it('stops at once when the deployed script does not know photos yet', async () => {
+    const fetcher = vi.fn(async () => json({ ok: false, error: 'Unknown action' }));
+    const photo = { bytes: new Uint8Array([1]), mimeType: 'image/png' };
+    expect(await savePhotos(cfg, 'X', [photo, photo], fetcher as never)).toEqual([]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it('reads "sold <stock no>" and nothing else', () => {

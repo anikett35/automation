@@ -984,7 +984,7 @@ describe('conversation flow', () => {
   const sender: Sender = { botPhoneId: BOT, from: DEALER, leadId: 'lead1' };
   const vision = { details: { make: 'Maruti Suzuki', model: 'Ciaz ZXI', year: 2014, exteriorColor: 'Black' }, carPhotoIndexes: [0], detailCardIndexes: [] };
 
-  function make(extra: Partial<Config> = {}): CarAutomation {
+  function make(extra: Partial<Config> = {}, more: Partial<Deps> = {}): CarAutomation {
     return new CarAutomation(cfg({ confirmBeforePost: true, ...extra }), store, {
       download: async () => ({ bytes: new Uint8Array([1]), mimeType: 'image/jpeg' }),
       read: (async () => { reads++; return vision; }) as unknown as Deps['read'],
@@ -998,6 +998,7 @@ describe('conversation flow', () => {
       ask: async (_s, text, choices) => { sent.push({ text, choices: choices.map((c) => c.id) }); },
       alert: async () => {},
       now: () => Date.parse('2026-11-28T08:00:00Z'),
+      ...more,
     });
   }
   const last = () => sent[sent.length - 1];
@@ -1096,6 +1097,17 @@ describe('conversation flow', () => {
     await say(a, 'n3', 'no number');
     expect(last().text).not.toContain('*Send the RC number or the VIN*');
     expect(last().text).toMatch(/Ready to post|Facebook/);
+  });
+
+  it('a car that is not on the website gives its own photos to the stock sheet', async () => {
+    const rows: Array<{ stockNo: string; link?: string | null; photos: number }> = [];
+    const a = make({ askClient: false }, { stockRow: async (row, photos = []) => { rows.push({ stockNo: row.stockNo, link: row.link, photos: photos.length }); } });
+    await a.onMessage(event('o1', 'image', '📎 Image received'));
+    await say(a, 'o2', 'Ciaz 2014 black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    await say(a, 'o3', 'no number');
+    for (let i = 0; i < 2 && !rows.length; i++) await say(a, `o4${i}`, '1');
+    expect(created).toEqual([]);
+    expect(rows).toEqual([{ stockNo: expect.stringMatching(/^NONUM/), link: null, photos: 1 }]);
   });
 
   it('"hi" shows Sell / Buy; 1 starts car posting, 2 gives the buy reply, hi shows the menu again', async () => {

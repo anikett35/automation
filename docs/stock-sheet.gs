@@ -10,6 +10,10 @@
  *    (ends in /exec) into Render as STOCK_SHEET_URL.
  * 4. Share the sheet: General access "Anyone with the link" - Viewer. Wapkit's Inventory reads it.
  *
+ * Updating a script that is already deployed: paste this file, save, select setup and press Run once
+ * (Google asks for permission to use Drive, for car photos). Only after that: Deploy > Manage
+ * deployments > Edit > Version: New version > Deploy. The /exec URL and the SECRET stay the same.
+ *
  * Staff can edit the sheet by hand: change Price, set Status to Sold, add rows. The bot only adds
  * new rows and updates the row with the same Stock No.
  */
@@ -20,6 +24,9 @@ var SHEET_ID = '';
 var HEADERS = ['Stock No', 'Car', 'Make', 'Model', 'Variant', 'Year', 'Fuel', 'Transmission', 'KM', 'Owners', 'Colour', 'Price', 'Status', 'Link', 'Posted On', 'Photos'];
 var FIELDS = ['stockNo', 'car', 'make', 'model', 'variant', 'year', 'fuel', 'transmission', 'km', 'owners', 'colour', 'price', 'status', 'link', 'postedOn', 'photos'];
 
+/** Drive folder for photos of cars that are not on the website. Made on first use. */
+var PHOTO_FOLDER = 'Capital Cars - Stock photos';
+
 /** Run once: creates the shared secret if there is none, and prints it for Render. */
 function setup() {
   var props = PropertiesService.getScriptProperties();
@@ -29,6 +36,7 @@ function setup() {
     props.setProperty('SECRET', secret);
   }
   sheet();
+  photoFolder();
   Logger.log('STOCK_SHEET_SECRET=' + secret);
 }
 
@@ -47,6 +55,29 @@ function sheet() {
     tab.getRange(1, HEADERS.length).setValue(HEADERS[HEADERS.length - 1]);
   }
   return tab;
+}
+
+function photoFolder() {
+  var props = PropertiesService.getScriptProperties();
+  var id = props.getProperty('PHOTO_FOLDER_ID');
+  if (id) {
+    try {
+      var known = DriveApp.getFolderById(id);
+      if (!known.isTrashed()) return known;
+    } catch (err) { /* deleted: make a new one */ }
+  }
+  var folder = DriveApp.createFolder(PHOTO_FOLDER);
+  props.setProperty('PHOTO_FOLDER_ID', folder.getId());
+  return folder;
+}
+
+/** Saves one photo in Drive, readable by anyone with its link, and returns a direct image link. */
+function savePhoto(body) {
+  if (!/^image\/(jpeg|png|webp)$/.test(body.mimeType || '') || !body.data) return reply({ ok: false, error: 'Missing photo' });
+  var name = String(body.name || 'car').replace(/[^\w.-]+/g, '_').slice(0, 80);
+  var file = photoFolder().createFile(Utilities.newBlob(Utilities.base64Decode(body.data), body.mimeType, name));
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  return reply({ ok: true, url: 'https://lh3.googleusercontent.com/d/' + file.getId() + '=w1600' });
 }
 
 /** Row number (1-based) of the stock number, or 0. */
@@ -68,6 +99,7 @@ function doPost(e) {
     var body = JSON.parse(e.postData.contents || '{}');
     var secret = PropertiesService.getScriptProperties().getProperty('SECRET');
     if (!secret || body.secret !== secret) return reply({ ok: false, error: 'Wrong secret' });
+    if (body.action === 'photo') return savePhoto(body);
     var tab = sheet();
 
     if (body.action === 'upsert') {
