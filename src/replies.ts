@@ -97,8 +97,8 @@ export function sellStart(): string {
   return '*Sell a car*\nSend the photos and details of the car, then send *done*.\nTo drop this car, send *cancel*.';
 }
 
-export function buyDone(): string {
-  return '*Done.*\nWe have noted that you want to buy a car. Our team will contact you.\nSend *hi* to start again.';
+export function buyAsk(): string {
+  return '*Buy a car*\nOur assistant will reply here with the cars we have and their prices.\nTo go back, send *hi*.';
 }
 
 export function cancelled(): string {

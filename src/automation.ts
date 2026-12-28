@@ -262,6 +262,8 @@ export class CarAutomation {
       (await this.store.lrange(keys.batch(sender.botPhoneId, sender.from))).length > 0;
     if (!carOpen && !isDoneWord(text)) {
       const mode = await this.store.get(modeKey);
+      // Buy: the Wapkit AI (inventory + trained model) answers buyers, so the bot stays silent here.
+      if (mode === 'buy' && !isGreetingWord(text)) return 'ignored';
       if (mode === 'menu') {
         if (/^\s*(1|sell)\s*[.!]*\s*$/i.test(text)) {
           await this.store.set(modeKey, 'sell', { ttlMs: MODE_TTL_MS });
@@ -269,8 +271,8 @@ export class CarAutomation {
           return 'menu';
         }
         if (/^\s*(2|buy)\s*[.!]*\s*$/i.test(text)) {
-          await this.store.del(modeKey);
-          await this.deps.reply(sender, replies.buyDone()).catch((e) => log.warn('reply_failed', { error: e }));
+          await this.store.set(modeKey, 'buy', { ttlMs: MODE_TTL_MS });
+          await this.deps.reply(sender, replies.buyAsk()).catch((e) => log.warn('reply_failed', { error: e }));
           return 'menu';
         }
         // "hi" again: show the menu once more. Any other text: silent, so an auto-reply bot cannot loop with us.

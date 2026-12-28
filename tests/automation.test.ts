@@ -1032,7 +1032,11 @@ describe('conversation flow', () => {
     expect(last().text).toContain('*1* Sell a car');
     expect(last().text).toContain('*2* Buy a car');
     await say(a, 'm2', '2');
-    expect(last().text).toContain('*Done.*');
+    expect(last().text).toContain('*Buy a car*');
+    const beforeText = last().text;
+    await a.onMessage(event('m2b', 'text', 'Maruti Swift 2019')); // buy mode: bot silent, the Wapkit AI answers
+    a.stop();
+    expect(last().text).toBe(beforeText);
     await say(a, 'm3', 'hi');
     expect(last().text).toContain('*1* Sell a car');
     await say(a, 'm4', '1');
