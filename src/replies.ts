@@ -98,7 +98,7 @@ export function sellStart(): string {
 }
 
 export function buyAsk(): string {
-  return '*Buy a car*\nOur assistant will reply here with the cars we have and their prices.\nTo go back, send *hi*.';
+  return '*Buy a car*\nWhich car do you want?\nType the model or your budget.\n\nExample: XUV700\nExample: automatic under 10 lakh\n\nTo go back, send *hi*.';
 }
 
 export function cancelled(): string {
