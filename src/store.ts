@@ -140,6 +140,10 @@ export const keys = {
   lock: (bot: string, from: string) => `lock:${bot}:${from}`,
   /** Menu choice of a sender: "menu" (asked Sell / Buy), "sell" (car posting on). Cleared when a car is posted. */
   mode: (bot: string, from: string) => `mode:${bot}:${from}`,
+  /** Last state set for Wapkit's AI in this chat: "on" or "off". Short-lived, so a tag changed by hand is corrected. */
+  ai: (bot: string, from: string) => `ai:${bot}:${from}`,
+  /** Senders whose chat has the Wapkit AI switched on (Buy): "bot|from|leadId". */
+  aiOn: 'ai-on',
   /** Senders with an open batch or a car waiting for details: "bot|from|leadId". */
   active: 'active',
   /** Senders whose batch waits for a Dealersip login. */

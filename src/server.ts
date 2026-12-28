@@ -203,7 +203,8 @@ async function main() {
   const resumed = await automation.resume();
   if (!(await store.get(keys.session))) log.warn('config_problem', { problem: 'No Dealersip session stored yet (POST /admin/dealersip-session or npm run session:set).' });
   void automation.keepAliveTick();
-  const keepAlive = setInterval(() => void automation.keepAliveTick(), KEEPALIVE_MS);
+  void automation.aiTick();
+  const keepAlive = setInterval(() => { void automation.keepAliveTick(); void automation.aiTick(); }, KEEPALIVE_MS);
 
   const server = createServer(automation, cfg, remoteLogin);
   server.listen(cfg.port, () => log.info('listening', { port: cfg.port, store: cfg.redisUrl ? 'redis' : cfg.stateFile, resumedBatches: resumed }));

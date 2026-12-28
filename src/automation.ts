@@ -92,6 +92,8 @@ export interface Deps {
   /** true/false, or the result with refreshed cookies (see client.keepAlive). */
   keepAlive(cookie: string | null): Promise<boolean | { ok: boolean; cookie: string | null }>;
   reply(sender: Sender, text: string): Promise<void>;
+  /** Switches Wapkit's AI agent on or off in this sender's chat. Left out = not managed. */
+  setAi?(sender: Sender, on: boolean): Promise<void>;
   /** A question with options: buttons/list when available, else the options as numbered text. */
   ask(sender: Sender, text: string, choices: Choice[]): Promise<void>;
   /** `link`: the login link, put into the fallback template outside the 24-hour window. */
@@ -119,6 +121,7 @@ export function defaultDeps(cfg: Config, wapkit: WapkitClient): Deps {
     lookupRc,
     keepAlive: (cookie) => keepAlive(cfg.dealersip.baseUrl, cookie),
     async reply(sender, text) { await wapkit.sendText(sender.leadId, sender.botPhoneId, text); },
+    async setAi(sender, on) { await wapkit.setAi(sender.leadId, on); },
     async replyImage(sender, url, caption) { await wapkit.sendImage(sender.leadId, sender.botPhoneId, url, caption); },
     async ask(sender, text, choices) {
       if (choices.length > 0 && cfg.wapkit.interactive) {
@@ -174,6 +177,8 @@ export function isGreetingWord(text: string): boolean {
 
 /** How long the Sell / Buy choice is remembered. */
 const MODE_TTL_MS = 2 * 60 * 60_000;
+/** How long the AI switch is trusted before it is set again (someone may edit the tag in Wapkit). */
+const AI_STATE_TTL_MS = 10 * 60_000;
 
 export function isCancelWord(text: string): boolean {
   return /^\s*(cancel|stop listing|discard)\s*[.!]*\s*$/i.test(text);
@@ -243,10 +248,23 @@ export class CarAutomation {
 
     // Tapped buttons / list rows arrive as "[Button Clicked: id | title]".
     const text = TEXT_TYPES.has(message.type) ? message.content ?? '' : '';
+    const modeKey = keys.mode(sender.botPhoneId, sender.from);
+    const carOpen = !!(await this.store.get(keys.pending(sender.botPhoneId, sender.from))) ||
+      (await this.store.lrange(keys.batch(sender.botPhoneId, sender.from))).length > 0;
+    const mode = await this.store.get(modeKey);
+    const buying = mode === 'buy' && !carOpen;
+    // One assistant per chat: the Wapkit AI answers in Buy, this bot answers everywhere else.
+    // Not awaited: a slow Wapkit must not change the order of the dealer's photos and details.
+    if (!isGreetingWord(text)) void this.switchAi(sender, buying);
     const soldStock = soldCommand(text);
     if (soldStock) {
       await this.markSold(sender, soldStock);
       return 'sold';
+    }
+    // Buy: the Wapkit AI (inventory + trained model) answers, so the bot is silent until "hi".
+    if (buying && !isGreetingWord(text)) {
+      await this.store.set(modeKey, 'buy', { ttlMs: MODE_TTL_MS }); // 2 hours from the last message
+      return 'ignored';
     }
     if (isCancelWord(text)) {
       await this.store.del(keys.batch(sender.botPhoneId, sender.from), keys.pending(sender.botPhoneId, sender.from), keys.mode(sender.botPhoneId, sender.from));
@@ -257,21 +275,17 @@ export class CarAutomation {
     }
 
     // Menu: with no car open, the dealer first chooses Sell (car posting) or Buy (buyer done reply).
-    const modeKey = keys.mode(sender.botPhoneId, sender.from);
-    const carOpen = !!(await this.store.get(keys.pending(sender.botPhoneId, sender.from))) ||
-      (await this.store.lrange(keys.batch(sender.botPhoneId, sender.from))).length > 0;
+    if (isGreetingWord(text)) await this.switchAi(sender, false); // before the menu goes out
     if (!carOpen && !isDoneWord(text)) {
-      const mode = await this.store.get(modeKey);
-      // Buy: the Wapkit AI (inventory + trained model) answers buyers, so the bot stays silent here.
-      if (mode === 'buy' && !isGreetingWord(text)) return 'ignored';
       if (mode === 'menu') {
-        if (/^\s*(1|sell)\s*[.!]*\s*$/i.test(text)) {
+        if (/^\s*(1|sell(\s+(a|my)\s+car)?)\s*[.!]*\s*$/i.test(text)) {
           await this.store.set(modeKey, 'sell', { ttlMs: MODE_TTL_MS });
           await this.deps.reply(sender, replies.sellStart()).catch((e) => log.warn('reply_failed', { error: e }));
           return 'menu';
         }
-        if (/^\s*(2|buy)\s*[.!]*\s*$/i.test(text)) {
+        if (/^\s*(2|buy(\s+(a|my)\s+car)?)\s*[.!]*\s*$/i.test(text)) {
           await this.store.set(modeKey, 'buy', { ttlMs: MODE_TTL_MS });
+          await this.switchAi(sender, true);
           await this.deps.reply(sender, replies.buyAsk()).catch((e) => log.warn('reply_failed', { error: e }));
           return 'menu';
         }
@@ -324,6 +338,36 @@ export class CarAutomation {
     }
     log.info('message_queued', { leadId: sender.leadId, type: message.type });
     return 'queued';
+  }
+
+  /** Sets who answers in this chat. Never throws: a failed call is tried again on the next message. */
+  private async switchAi(sender: Sender, on: boolean): Promise<void> {
+    if (!this.deps.setAi) return;
+    const key = keys.ai(sender.botPhoneId, sender.from);
+    const wanted = on ? 'on' : 'off';
+    try {
+      if ((await this.store.get(key)) === wanted) return;
+      if (on) await this.store.sadd(keys.aiOn, senderId(sender)); // first: aiTick must find it after a crash
+      await this.deps.setAi(sender, on);
+      await this.store.set(key, wanted, { ttlMs: AI_STATE_TTL_MS });
+      if (!on) await this.store.srem(keys.aiOn, senderId(sender));
+      log.info('wapkit_ai_switched', { leadId: sender.leadId, on });
+    } catch (error) {
+      log.warn('wapkit_ai_switch_failed', { leadId: sender.leadId, on, error });
+    }
+  }
+
+  /** Buy ends 2 hours after the last message: the Wapkit AI is then switched off in that chat again. */
+  async aiTick(): Promise<void> {
+    try {
+      for (const id of await this.store.smembers(keys.aiOn)) {
+        const sender = parseSender(id);
+        if (!sender || (await this.store.get(keys.mode(sender.botPhoneId, sender.from))) === 'buy') continue;
+        await this.switchAi(sender, false);
+      }
+    } catch (error) {
+      log.warn('wapkit_ai_tick_failed', { error });
+    }
   }
 
   /** (Re)starts the sender's timer: the batch runs `delayMs` after their last message. */

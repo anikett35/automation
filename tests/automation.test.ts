@@ -265,6 +265,78 @@ describe('automation', () => {
     replies = []; acks = []; asked = []; created = []; uploads = [];
   });
 
+  describe('Sell / Buy menu and the Wapkit AI', () => {
+    let ai: boolean[]; // every switch sent to Wapkit
+    const make = (setAi: Deps['setAi'] = async (_s, on) => { ai.push(on); }) =>
+      new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }, { setAi }));
+    let n = 0;
+    const say = (a: CarAutomation, text: string) => a.onMessage(event(`menu${n++}`, 'text', text));
+    beforeEach(() => { ai = []; });
+
+    it('hi: AI off and one menu; "Sell my car" starts selling with the AI still off', async () => {
+      const a = make();
+      expect(await say(a, 'Hi')).toBe('menu');
+      expect(replies[0]).toContain('*1* Sell a car');
+      expect(await say(a, 'Sell my car')).toBe('menu');
+      expect(replies[1]).toContain('*Sell a car*');
+      expect(ai).toEqual([false]);
+      a.stop();
+    });
+
+    it('buy: AI on and this bot silent, even for cancel, done and photos; hi brings the menu back', async () => {
+      const a = make();
+      await say(a, 'hi');
+      expect(await say(a, '2')).toBe('menu');
+      expect(replies[1]).toContain('*Buy a car*');
+      for (const text of ['Nexon hai kya?', 'cancel', 'done', '1', 'price: 500000']) expect(await say(a, text)).toBe('ignored');
+      expect(await a.onMessage(event('buyphoto', 'image', 'x'))).toBe('ignored');
+      expect(replies).toHaveLength(2);
+      expect(ai).toEqual([false, true]);
+      expect(await say(a, 'hi')).toBe('menu');
+      expect(ai).toEqual([false, true, false]);
+      expect(replies[2]).toContain('What do you want to do?');
+      a.stop();
+    });
+
+    it('text before any menu: silent, and the AI is switched off', async () => {
+      const a = make();
+      expect(await say(a, 'Thank you for contacting us')).toBe('ignored');
+      await vi.waitFor(() => expect(ai).toEqual([false]));
+      expect(replies).toEqual([]);
+      a.stop();
+    });
+
+    it('never touches the AI for a buyer', async () => {
+      const a = make();
+      await a.onMessage(event('buyer', 'text', 'hi', '919999999999'));
+      expect(ai).toEqual([]);
+      a.stop();
+    });
+
+    it('switches the AI off when Buy has run out, not before', async () => {
+      const a = make();
+      await say(a, 'hi');
+      await say(a, 'buy a car');
+      await a.aiTick();
+      expect(ai).toEqual([false, true]);
+      await store.del(keys.mode(BOT, DEALER)); // 2 hours passed
+      await a.aiTick();
+      await a.aiTick();
+      expect(ai).toEqual([false, true, false]);
+      a.stop();
+    });
+
+    it('still answers when Wapkit refuses the switch, and tries again on the next message', async () => {
+      const setAi = vi.fn(async () => { throw new Error('HTTP 500'); });
+      const a = make(setAi);
+      expect(await say(a, 'hi')).toBe('menu');
+      expect(await say(a, 'hello')).toBe('ignored');
+      expect(replies).toHaveLength(2);
+      expect(setAi).toHaveBeenCalledTimes(2);
+      a.stop();
+    });
+  });
+
   it('queues allowed dealer messages and ignores everyone else', async () => {
     const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
     expect(await a.onMessage(event('m1', 'image', '📎 Image received'))).toBe('queued');

@@ -114,6 +114,20 @@ export class WapkitClient {
     return body;
   }
 
+  /**
+   * Switches Wapkit's AI agent on or off for one contact. Wapkit never answers a contact that has
+   * the "no-ai" tag. Removal is exact, so the spellings people type by hand are listed too.
+   */
+  async setAi(leadId: string, on: boolean): Promise<void> {
+    const res = await this.fetcher(`${this.baseUrl}/api/v1/leads/${encodeURIComponent(leadId)}/tags`, {
+      method: 'POST',
+      headers: this.headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(on ? { remove: ['no-ai', 'No-AI', 'NO-AI'] } : { add: ['no-ai'] }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new WapkitError(`Wapkit tags: HTTP ${res.status} ${(await res.text().catch(() => '')).slice(0, 200)}`, res.status);
+  }
+
   /** Sends a WhatsApp text to a phone number (used for alerts). */
   /**
    * Text to a number. `fallbackTemplate` is sent instead when the number has not messaged in the
