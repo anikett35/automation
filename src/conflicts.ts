@@ -78,11 +78,12 @@ export function modelChoices(options: TrimOption[], d: CarDetails, limit = 8): s
 export function modelChoiceOptions(options: TrimOption[], d: CarDetails, limit = 8): TrimOption[] {
   const id = identify(d);
   const words = tokens(d.model ?? '').filter((t) => !MAKE_ALIASES[t] && !IGNORE.has(t) && !DESCRIPTIVE.test(t));
-  const first = words[0];
-  if (!first) return [];
-  const hits = options.filter((o) => {
-    const t = tokens(o.name);
-    return t.includes(first) && (!id?.make || t.some((w) => MAKE_ALIASES[w] === id.make));
-  });
-  return hits.slice(0, limit);
+  const sameMake = options.filter((o) => !id?.make || tokens(o.name).some((w) => MAKE_ALIASES[w] === id.make));
+  // Closest first: most typed model words in the trim name. A model not in Dealersip still gets
+  // the same make's trims, so the dealer can pick the nearest one and the car still posts.
+  const scored = sameMake
+    .map((o) => ({ o, overlap: words.filter((w) => tokens(o.name).includes(w)).length }))
+    .sort((a, b) => b.overlap - a.overlap);
+  if (scored.length === 0) return [];
+  return scored.slice(0, limit).map((s) => s.o);
 }
