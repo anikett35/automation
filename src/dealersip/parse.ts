@@ -123,10 +123,10 @@ export function sanitizeDetails(value: unknown): CarDetails {
   return out;
 }
 
-/** Later sources win; empty values never overwrite. Features are combined. */
 /** A pasted "*Colour:* White" leaves WhatsApp's bold marks in the value: they are not part of it. */
 const unmarked = (value: string) => value.replace(/^[\s*_~]+|[\s*_~]+$/g, '');
 
+/** Later sources win; empty values never overwrite. Features are combined. */
 export function mergeDetails(...parts: Array<CarDetails | null | undefined>): CarDetails {
   const out: CarDetails = {};
   for (const part of parts) {

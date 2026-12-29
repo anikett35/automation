@@ -554,7 +554,8 @@ export class CarAutomation {
       return `*${where}:* sent. Links follow shortly.`;
     } catch (error) {
       log.error('make_post_failed', { error: error instanceof Error ? error.message : String(error) });
-      return '*Facebook / Instagram:* not sent this time. The website listing is done.';
+      // No "website listing is done" here: a social-only car is not on the website.
+      return '*Facebook / Instagram:* not sent this time.';
     }
   }
 

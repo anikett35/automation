@@ -147,6 +147,19 @@ describe('trims', () => {
     expect((await readCarMessages({ texts: [], images }, down)).failed).toBe(true);
   });
 
+  it('keeps asking the main AI when the backup fails too', async () => {
+    let calls = 0;
+    const flaky = { provider: 'nvidia', model: 'm', client: { chat: { completions: { create: vi.fn(async () => {
+      if (calls++ === 0) throw new Error('503 unavailable');
+      return { choices: [{ message: { content: '{"kind":"details_card","details":{"year":2019}}' } }] };
+    }) } } } } as unknown as VisionProvider;
+    const badKey = { provider: 'gemini', model: 'g', client: { chat: { completions: { create: vi.fn(async () => { throw new Error('400 bad key'); }) } } } } as unknown as VisionProvider;
+    const images = Array.from({ length: 7 }, (_, index) => ({ index, bytes: new Uint8Array([1]), mimeType: 'image/jpeg' }));
+    const result = await readCarMessages({ texts: [], images }, flaky, badKey);
+    expect(result.details.year).toBe(2019); // the 7th photo, read after the failure, still goes to the main AI
+    expect(calls).toBe(7);
+  });
+
   it('has a backup only when a second key is set', () => {
     expect(backupProvider({ provider: 'nvidia' }, {})).toBeNull();
     expect(backupProvider({ provider: 'nvidia' }, { GEMINI_API_KEY: 'k' })).toMatchObject({ provider: 'gemini', model: 'gemini-3.5-flash-lite' });
@@ -1257,6 +1270,17 @@ describe('conversation flow', () => {
     await say(a, 'q4', '3');
     expect(created).toEqual([]);
     expect(last().text).toMatch(/cancel/i);
+  });
+
+  it('a car not on the website never says the website listing is done when social posting fails', async () => {
+    const withMake = { askClient: false, make: { webhookUrl: 'https://hook.example/x', webhookUrlInstagram: '', apiKey: 'K' }, mediaBaseUrl: 'https://bot.example' };
+    const a = make(withMake, { makePost: async () => { throw new Error('make down'); } });
+    await a.onMessage(event('s1', 'image', '📎 Image received'));
+    await say(a, 's2', 'Ciaz 2014 black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    await say(a, 's3', 'no number');
+    await say(a, 's4', '1');
+    expect(last().text).toMatch(/not sent this time/);
+    expect(last().text).not.toMatch(/website listing is done/);
   });
 
   it('a car that is not on the website gives its own photos to the stock sheet', async () => {

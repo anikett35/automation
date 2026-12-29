@@ -178,19 +178,20 @@ export async function readCarMessages(
   const main = provider ?? visionProvider();
   const p = input.model ? { ...main, model: input.model } : main;
   const second = backup !== undefined ? backup : provider ? null : backupProvider(main);
-  // Once the main service fails a call, the calls after it go straight to the backup.
+  // Once the backup has answered for a failed call, the calls after it go straight to the backup.
+  // A backup that fails too (wrong key, out of quota) never takes over: the main service is still asked.
   let mainDown = false;
   const askEither = async (system: string, content: unknown, opts: { timeoutMs?: number; maxRetries?: number } = {}) => {
     if (!second) return ask(p, system, content, opts);
-    if (!mainDown) {
-      try {
-        return await ask(p, system, content, opts);
-      } catch (error) {
-        mainDown = true;
-        log.warn('ai_backup_used', { provider: p.provider, backup: second.provider, error: error instanceof Error ? error.message : String(error) });
-      }
+    if (mainDown) return ask(second, system, content, opts);
+    try {
+      return await ask(p, system, content, opts);
+    } catch (error) {
+      log.warn('ai_backup_used', { provider: p.provider, backup: second.provider, error: error instanceof Error ? error.message : String(error) });
+      const answer = await ask(second, system, content, opts);
+      mainDown = true;
+      return answer;
     }
-    return ask(second, system, content, opts);
   };
   const readings: Array<{ index: number; reading: ImageReading }> = [];
   let answered = 0;
