@@ -297,7 +297,7 @@ export function clientQuestion(): Question {
       { id: 'car_client_add', title: 'Add name and number' },
       { id: 'car_client_skip', title: 'Skip' },
     ] },
-    text: '*Client details?*\nStored on this car only. Not posted on the website, Facebook or Instagram.',
+    text: '*Client details?*\nAdd the client name and number for your own record. It is not shown in any post.',
   };
 }
 

@@ -167,5 +167,7 @@ export function missingFields(d: CarDetails, trimFound: boolean): RequiredField[
 
 /** Short title for replies, e.g. "2014 Maruti Suzuki Ciaz ZXI". */
 export function carTitle(d: CarDetails): string {
-  return [d.year, d.make, d.model, d.variant].filter(Boolean).join(' ') || 'Car';
+  // A model typed with its make ("Maruti Suzuki Baleno") must not show the make twice.
+  const make = d.make && d.model?.toLowerCase().startsWith(d.make.toLowerCase()) ? undefined : d.make;
+  return [d.year, make, d.model, d.variant].filter(Boolean).join(' ') || 'Car';
 }

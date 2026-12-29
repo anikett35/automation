@@ -252,7 +252,7 @@ describe('automation', () => {
       upload: vi.fn(async (_s, _pid, _b, name) => { uploads.push(name); }) as unknown as Deps['upload'],
       lookupRc: vi.fn(async (_s, rc) => ({ rc, found: false, error: 'RC not found' })) as unknown as Deps['lookupRc'],
       keepAlive: async (cookie) => cookie === 'ASP.NET_SessionId=good',
-      reply: async (_s, text) => { (/^\*(Received|Checking your car now)\.\*/.test(text) ? acks : replies).push(text); },
+      reply: async (_s, text) => { (/^\*(Received|Checking your car now|Posting your car now)\.\*/.test(text) ? acks : replies).push(text); },
       // A question with options: recorded as the numbered text the dealer would see without buttons.
       ask: async (_s, text, choices) => { replies.push(choices.length ? `${text}\n\n${numberedOptions(choices)}` : text); asked.push(choices.map((c) => c.id)); },
       alert: async () => {},
@@ -564,6 +564,7 @@ km: 60000`));
 
     // Same RC again (e.g. a retry): no second paid lookup.
     await store.srem(keys.vins, 'MA3TESTVIN0000001');
+    await store.srem(keys.vins, 'MH12AB1234');
     await a.onMessage(event('r3', 'text', `rc: MH12AB1234
 interior: Black
 price: 360000
@@ -664,7 +665,7 @@ km: 66000`));
     expect(created[0].details.price).toBe(480000);
   });
 
-  it('RC service down: not cached, checked again on "done"', async () => {
+  it('RC service down: remembered briefly, checked again on "done"', async () => {
     let calls = 0;
     const lookup = vi.fn(async (_s: unknown, rc: string) => (++calls === 1
       ? parseRcResponse(rc, { status: 'error', message: "Government's RC Verification is down. Please try after some time." })
@@ -675,7 +676,9 @@ km: 66000`));
     await a.processBatch(sender);
     expect(created).toHaveLength(0);
     expect(replies[0]).toContain('*RC check not available right now*');
-    expect(await store.get(keys.rc('MH12AB1234'))).toBeNull();
+    expect(JSON.parse((await store.get(keys.rc('MH12AB1234')))!)).toMatchObject({ temporary: true });
+    await a.processBatch(sender); // another message soon after: no second wait for the service
+    expect(lookup).toHaveBeenCalledTimes(1);
     await a.processBatch(sender, true); // dealer sends "done"
     expect(lookup).toHaveBeenCalledTimes(2);
     expect(created[0]).toMatchObject({ trimId: 394 });
@@ -1149,6 +1152,63 @@ describe('conversation flow', () => {
     // The website is impossible without RC or VIN, so it is not offered.
     expect(last().choices).toEqual(['car_fb', 'car_all', 'car_cancel']);
     expect(last().text).toContain('does not go on the website');
+  });
+
+  it('an RC number alone is enough for the website when the RC service is down; not posted twice', async () => {
+    const down = async (_s: unknown, rc: string) => ({ rc, found: false, temporary: true, error: 'service down' });
+    const a = make({ askClient: false }, { lookupRc: down as unknown as Deps['lookupRc'] });
+    const car = 'Ciaz 2014 black\nrc: MH12AB1234\nprice: 4.5 lakh\nkm: 66000\ninterior: beige';
+    await a.onMessage(event('v1', 'image', '📎 Image received'));
+    await say(a, 'v2', car);
+    expect(last().text).not.toContain('*Send the RC number or the VIN*');
+    expect(last().text).toContain('Ready to post');
+    expect(last().choices).not.toContain('car_fb');
+    await say(a, 'v3', '2');
+    expect(created).toHaveLength(1);
+    expect(created[0].details.registration).toBe('MH12AB1234');
+    expect(created[0].details.vin).toBeUndefined();
+
+    await a.onMessage(event('v4', 'image', '📎 Image received'));
+    await say(a, 'v5', car);
+    await say(a, 'v6', '2');
+    expect(created).toHaveLength(1);
+    expect(sent.map((m) => m.text).join('\n')).toContain('(RC MH12AB1234) is already on the website');
+  });
+
+  it('the RC warning is said once and posting is announced', async () => {
+    let up = false;
+    const lookup = async (_s: unknown, rc: string) => (up
+      ? parseRcResponse(rc, RC_SAMPLE)
+      : { rc, found: false, temporary: true, error: 'service down' });
+    const a = make({ askClient: false }, { lookupRc: lookup as unknown as Deps['lookupRc'] });
+    await a.onMessage(event('w1', 'image', '📎 Image received'));
+    await say(a, 'w2', 'Ciaz 2014 black\nrc: MH12AB1234\nprice: 4.5 lakh\nkm: 66000');
+    expect(last().text).toContain('*RC check not available right now*');
+    await say(a, 'w3', 'interior: beige');
+    expect(last().text).toContain('Ready to post');
+    expect(last().text).not.toContain('*RC check not available right now*');
+    up = true;
+    await say(a, 'w4', '2');
+    const posting = sent.findIndex((m) => m.text.startsWith('*Posting your car now.*'));
+    expect(posting).toBeGreaterThan(-1);
+    expect(created).toHaveLength(1);
+  });
+
+  it('a model the dealer chose is not replaced when the RC check works later', async () => {
+    let up = false;
+    const lookup = async (_s: unknown, rc: string) => (up
+      ? parseRcResponse(rc, RC_SAMPLE)
+      : { rc, found: false, temporary: true, error: 'service down' });
+    const a = make({ askClient: false }, { lookupRc: lookup as unknown as Deps['lookupRc'] });
+    await a.onMessage(event('m1', 'image', '📎 Image received'));
+    await say(a, 'm2', 'rc: MH12AB1234\nmodel: Maruti Suzuki Baleno DELTA (CVT)\nyear: 2019\ncolor: Black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    expect(last().choices[1]).toBe('car_trim_362');
+    await say(a, 'm3', '2'); // the dealer picks a model while the RC service is down
+    up = true;
+    await store.del(keys.rc('MH12AB1234')); // the 2 minutes have passed
+    await say(a, 'm4', '2');
+    expect(created).toHaveLength(1);
+    expect(created[0].trimId).toBe(362); // not RC_SAMPLE's 394
   });
 
   it('a car without RC or VIN can still be cancelled with "3"', async () => {

@@ -80,8 +80,8 @@ export function listed(r: {
   return parts.join('\n\n');
 }
 
-export function alreadyListed(title: string, vin: string, client?: string): string {
-  return `*Already listed*\n\n${title} (VIN ${vin}) is already on the website.\nIt was not posted again on the website.${client ? `\n*Client:* ${client}` : ''}`;
+export function alreadyListed(title: string, carNumber: string, client?: string): string {
+  return `*Already listed*\n\n${title} (${carNumber}) is already on the website.\nIt was not posted again on the website.${client ? `\n*Client:* ${client}` : ''}`;
 }
 
 /** The AI that reads the photos is not working: the dealer answers the questions instead. */
@@ -161,8 +161,16 @@ export function photosNotUsed(count: number, label: string): string {
 
 export function rcUnavailable(rc: string): string {
   return `*RC check not available right now* (government service is down).
-RC ${rc} will be checked again when you send *done* in a few minutes.
-Or send the details yourself.`;
+No problem: answer the questions and your car is posted with RC ${rc}. VIN is not needed.
+Send *done* later to check the RC again.`;
+}
+
+export function modelKept(name: string): string {
+  return `*Model kept as you chose:* ${name}\nIf the RC is right, send model: and the correct name.`;
+}
+
+export function posting(): string {
+  return '*Posting your car now.*\nThis takes about 1 minute. You will get the link here.';
 }
 
 export function checking(): string {
@@ -191,7 +199,7 @@ export function questionMessage(title: string, summary: string, notes: string[],
 /** Everything the listing will show, before the dealer confirms. */
 export function readyToPost(r: {
   trimName: string; year?: number; price: number; kilometers: number; color?: string; interior?: string;
-  rc?: string; vin?: string; photos: number; notes?: string[]; client?: string;
+  rc?: string; vin?: string; photos: number; notes?: string[]; client?: string; owners?: string; insurance?: string;
 }): string {
   const rows = [
     `*Car:* ${r.trimName}`,
@@ -202,6 +210,8 @@ export function readyToPost(r: {
     r.interior ? `*Interior:* ${r.interior}` : null,
     r.rc ? `*RC:* ${r.rc}` : null,
     r.vin ? `*VIN:* ${r.vin}` : null,
+    r.owners ? `*Owner:* ${r.owners}` : null,
+    r.insurance ? `*Insurance:* ${r.insurance}` : null,
     r.client ? `*Client:* ${r.client}` : null,
     `*Photos:* ${r.photos}`,
   ].filter(Boolean).join('\n');

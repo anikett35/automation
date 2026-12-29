@@ -71,6 +71,8 @@ export interface PendingCar {
   /** Client question answered (number typed or skipped). */
   clientDone?: boolean;
   trimName?: string;
+  /** The dealer chose or typed the model: a later RC result does not replace it. */
+  picked?: boolean;
   /** Dealer said "no number": post to Facebook / Instagram only, no website listing. */
   noNumber?: boolean;
 }
@@ -620,20 +622,42 @@ export class CarAutomation {
     return true;
   }
 
-  /** RC lookup, cached per RC number: each Dealersip lookup can cost a paid credit. */
-  private async rcInfo(session: DealersipSession, rc: string, formHtml: string): Promise<RcInfo> {
+  /** Downloads the photos not yet in hand, a few at a time: one by one made posting slow. */
+  private async fetchPhotos(ids: string[], into: Map<string, { id: string; bytes: Uint8Array; mimeType: string }>): Promise<void> {
+    const missing = ids.filter((id) => !into.has(id));
+    for (let i = 0; i < missing.length; i += 4) {
+      await Promise.all(missing.slice(i, i + 4).map(async (id) => {
+        try {
+          into.set(id, { id, ...(await this.deps.download(id)) });
+        } catch (error) {
+          log.warn('media_download_failed', { messageId: id, error });
+        }
+      }));
+    }
+  }
+
+  /**
+   * RC lookup, cached per RC number: each Dealersip lookup can cost a paid credit. "Service down"
+   * is remembered for 2 minutes so every answer does not wait for it again; `retry` ("done") asks anew.
+   */
+  private async rcInfo(session: DealersipSession, rc: string, formHtml: string, retry: boolean): Promise<RcInfo> {
     const cached = await this.store.get(keys.rc(rc));
-    if (cached) return JSON.parse(cached) as RcInfo;
+    if (cached) {
+      const info = JSON.parse(cached) as RcInfo;
+      if (!info.temporary || !retry) return info;
+    }
     try {
       const info = await this.deps.lookupRc(session, rc, formHtml);
-      // Found: keep 30 days. Not found: 1 hour. Government service down: not kept, retried next time.
-      if (!info.temporary) await this.store.set(keys.rc(rc), JSON.stringify(info), { ttlMs: info.found ? 30 * 24 * 3600_000 : 3600_000 });
+      // Found: keep 30 days. Not found: 1 hour. Government service down: 2 minutes.
+      await this.store.set(keys.rc(rc), JSON.stringify(info), { ttlMs: info.temporary ? 2 * 60_000 : info.found ? 30 * 24 * 3600_000 : 3600_000 });
       log.info('rc_lookup', { rc, found: info.found, temporary: info.temporary, trimId: info.trimId, vin: !!info.vin });
       return info;
     } catch (error) {
       if (error instanceof DealersipSessionExpiredError) throw error;
       log.warn('rc_lookup_failed', { rc, error });
-      return { rc, found: false, temporary: true, error: 'lookup failed or timed out' }; // not cached: retried next time
+      const info: RcInfo = { rc, found: false, temporary: true, error: 'lookup failed or timed out' };
+      await this.store.set(keys.rc(rc), JSON.stringify(info), { ttlMs: 2 * 60_000 });
+      return info;
     }
   }
 
@@ -708,18 +732,13 @@ export class CarAutomation {
       }
       const imageMessages = messages.filter((m) => m.type === 'image').slice(0, this.cfg.maxPhotos + 2);
 
-      const downloaded: Array<{ id: string; bytes: Uint8Array; mimeType: string }> = [];
-      for (const m of imageMessages) {
-        try {
-          downloaded.push({ id: m.id, ...(await this.deps.download(m.id)) });
-        } catch (error) {
-          log.warn('media_download_failed', { leadId, messageId: m.id, error });
-        }
-      }
+      const got = new Map<string, { id: string; bytes: Uint8Array; mimeType: string }>();
+      await this.fetchPhotos(imageMessages.map((m) => m.id), got);
+      const downloaded = imageMessages.map((m) => got.get(m.id)).filter((p): p is { id: string; bytes: Uint8Array; mimeType: string } => !!p);
 
       const keyValue = mergeDetails(...texts.map(parseKeyValueText));
       let vision: VisionResult = { details: {}, carPhotoIndexes: [], detailCardIndexes: [] };
-      if (downloaded.length > 0 || texts.some((t) => !onlyKeyValueLines(t))) {
+      if (downloaded.length > 0 || texts.some((t) => !onlyKeyValueLines(t) && !isNoNumberWord(t))) {
         const images: VisionImage[] = downloaded.map((d, index) => ({ index, bytes: d.bytes, mimeType: d.mimeType }));
         vision = await this.deps.read({ texts, images, model: this.cfg.visionModel || undefined });
       }
@@ -767,17 +786,19 @@ export class CarAutomation {
       const plateRc = choosePlate(vision.plates ?? []);
       const rcNumber = normalizeRc(keyValue.registration) ?? findRcInText(texts) ?? normalizeRc(held?.details.registration) ?? plateRc;
       if (rcNumber && rcNumber === plateRc && !normalizeRc(held?.details.registration)) notes.push(replies.plateRead(plateRc));
-      const rc = rcNumber ? await this.rcInfo(session, rcNumber, formHtml) : null;
+      const rc = rcNumber ? await this.rcInfo(session, rcNumber, formHtml, asked) : null;
       let fromRc = rc ? rcDetails(rc) : null;
       // Conflict 3: the RC belongs to a different car than the one described: use neither guess.
       const described = sent ?? identify(held?.details);
       const rcMismatch = !!(rc?.found && differentCars(identify(fromRc), described));
+      const rcIsNew = !!rc && normalizeRc(held?.details.registration) !== rc.rc;
       if (rcMismatch) {
         notes.push(replies.rcMismatch(rc!.rc, identify(fromRc)?.label ?? 'different car', described?.label ?? 'different car'));
         fromRc = null;
       } else if (rc && !rc.found) {
-        notes.push(rc.temporary ? replies.rcUnavailable(rc.rc) : replies.rcNotFound(rc.rc, rc.error));
-      } else if (rc?.found && normalizeRc(held?.details.registration) !== rc.rc) { // shown once, when new
+        // Said once, and again on "done": repeating it above every question confused the dealer.
+        if (asked || rcIsNew) notes.push(rc.temporary ? replies.rcUnavailable(rc.rc) : replies.rcNotFound(rc.rc, rc.error));
+      } else if (rc?.found && (rcIsNew || (rc.vin && !held?.details.vin))) { // shown once, also when a later retry works
         notes.push(replies.rcFound(rc.rc, [rc.trimName ?? rc.makerModel, rc.year, rc.fuel, rc.vin && `VIN ${rc.vin}`].filter(Boolean).join(', ')));
       }
       const rcColor = fromRc?.exteriorColor;
@@ -826,11 +847,15 @@ export class CarAutomation {
       }
       // Dealersip resolves the RC to its own trim; a "model:" typed by the dealer still overrides it.
       const typedModel = !!(keyValue.model || answer.details.model);
+      const sameCar = !held?.details.registration || !details.registration || normalizeRc(held.details.registration) === details.registration;
+      const chosenBefore = !!(held?.picked && held.trimId && sameCar);
       let trim = null as ReturnType<typeof matchTrim>;
       if (answer.trim) {
         trim = { trim: answer.trim, score: 100 };
       } else if (typedModel) {
         trim = matchTrim(trimOptions, details);
+      } else if (chosenBefore) {
+        trim = { trim: { id: held!.trimId!, name: held!.trimName ?? '' }, score: 100 };
       } else if (rc?.trimId && !rcMismatch) {
         trim = { trim: trimOptions.find((o) => o.id === rc.trimId) ?? { id: rc.trimId, name: rc.trimName ?? '' }, score: 100 };
       } else if (held?.trimId) {
@@ -839,15 +864,21 @@ export class CarAutomation {
         trim = matchTrim(trimOptions, details);
       }
       if (trim && trim.score === 100) delete details.variant;
+      const picked = !!answer.trim || (typedModel && trim?.score === 100) || chosenBefore;
+      // The RC names another variant than the one the dealer chose: say which one will be posted.
+      if (picked && trim && rc?.found && !rcMismatch && rc.trimId && rc.trimId !== trim.trim.id && (rcIsNew || !held?.details.vin)) {
+        notes.push(replies.modelKept(trim.trim.name));
+      }
       const title = trim ? [details.year, trim.trim.name].filter(Boolean).join(' ') : carTitle(details);
       // No RC and no VIN, and the dealer said so: post to Facebook / Instagram only (no website listing).
       // Remembered on the pending car: the "no number" text is only in the message that said it.
       // "no number" is an answer to the open RC / VIN question, so it is never "nothing new".
       const saidNoNumber = texts.some((t) => isNoNumberWord(t));
       const noNumber = !!held?.noNumber || saidNoNumber;
-      // "no number" = no VIN. An RC typed without a VIN (RC service down) still goes to Facebook / Instagram only.
-      const socialOnly = noNumber && !details.vin;
-      const missing = missingFields(details, !!trim).filter((f) => !(socialOnly && f === 'vin'));
+      // The website accepts a car with its RC number alone, so the VIN is asked only when there is
+      // no RC number either. Without both, "no number" means Facebook / Instagram only.
+      const socialOnly = noNumber && !details.vin && !details.registration;
+      const missing = missingFields(details, !!trim).filter((f) => !(f === 'vin' && (socialOnly || details.registration)));
       // Client number: asked once per car, after the details, before the posting menu. Stored on the
       // car (Dealersip note, completion message). Never posted to website / Facebook / Instagram.
       let client = held?.client;
@@ -861,6 +892,7 @@ export class CarAutomation {
         ...(client ? { client } : {}),
         ...(clientDone ? { clientDone: true } : {}),
         ...(trim && trim.score === 100 ? { trimId: trim.trim.id, trimName: trim.trim.name } : {}),
+        ...(picked ? { picked: true } : {}),
       });
 
       // Bot-to-bot loop guard: the sender's phone may run its own auto-reply bot ("Thanks for your
@@ -922,7 +954,7 @@ export class CarAutomation {
         await this.store.lshift(batchKey, ids.length);
         await this.deps.ask(sender, replies.readyToPost({
           trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
-          color: details.exteriorColor, interior: details.interiorColor, rc: details.registration, vin: details.vin, photos: photoIds.length,
+          color: details.exteriorColor, interior: details.interiorColor, rc: details.registration, vin: details.vin, photos: photoIds.length, owners: details.owners, insurance: details.insurance,
           client, notes,
         }) + '\n\n' + q.text, q.ask.choices);
         log.info('waiting_for_confirm', { leadId });
@@ -937,6 +969,7 @@ export class CarAutomation {
       }
 
       if (socialOnly) {
+        await this.deps.reply(sender, replies.posting()).catch((e) => log.warn('reply_failed', { error: e }));
         await this.store.del(keys.pending(botPhoneId, from));
         await this.store.lshift(batchKey, ids.length);
         if ((await this.store.lrange(batchKey)).length === 0) await this.store.srem(keys.active, senderId(sender));
@@ -967,8 +1000,11 @@ export class CarAutomation {
         return;
       }
 
-      const vin = details.vin!.toUpperCase();
-      if (await this.store.sismember(keys.vins, vin)) {
+      // A car is known by its VIN and by its RC number: either one already listed means listed.
+      const vin = details.vin?.toUpperCase();
+      const carNumbers = [vin, details.registration?.toUpperCase()].filter(Boolean) as string[];
+      const listedBefore = await Promise.all(carNumbers.map((n) => this.store.sismember(keys.vins, n)));
+      if (listedBefore.some(Boolean)) {
         await this.store.del(keys.pending(botPhoneId, from));
         await this.store.lshift(batchKey, ids.length);
         await this.store.srem(keys.active, senderId(sender));
@@ -996,10 +1032,12 @@ export class CarAutomation {
           socialNote = await this.postSocial(caption, socialPhotos, null, stockNumber, channels, senderId(sender));
         }
         for (const id of ids) await this.store.del(keys.message(id));
-        await this.deps.reply(sender, replies.alreadyListed(title, vin, client) + (socialNote ? `\n\n${socialNote}` : ''));
+        await this.deps.reply(sender, replies.alreadyListed(title, vin ? `VIN ${vin}` : `RC ${details.registration}`, client) + (socialNote ? `\n\n${socialNote}` : ''));
         log.info('already_listed_social', { leadId, social: !!socialNote });
         return;
       }
+
+      await this.deps.reply(sender, replies.posting()).catch((e) => log.warn('reply_failed', { error: e }));
 
       // Stock number "W" + yymmdd + 3-digit counter = 10 chars (Dealersip's limit). Dealersip refuses
       // a number it already has (e.g. after the counter was reset), so try the next one.
@@ -1018,7 +1056,7 @@ export class CarAutomation {
         }
       }
       // The car now exists in Dealersip: clear the batch first so nothing can post it twice.
-      await this.store.sadd(keys.vins, vin);
+      for (const n of carNumbers) await this.store.sadd(keys.vins, n);
       await this.store.del(keys.pending(botPhoneId, from));
       await this.store.lshift(batchKey, ids.length);
       if ((await this.store.lrange(batchKey)).length === 0) await this.store.srem(keys.active, senderId(sender));
@@ -1026,6 +1064,8 @@ export class CarAutomation {
       const inMemory = new Map(newPhotos.map((p) => [p.id, p]));
       let uploaded = 0;
       const fbPhotos: FacebookPhoto[] = [];
+      await this.fetchPhotos(photoIds, inMemory);
+      // Uploaded one at a time: the website keeps them in the order they arrive (the first is the cover).
       for (const [i, id] of photoIds.entries()) {
         try {
           const photo = inMemory.get(id) ?? { id, ...(await this.deps.download(id)) };
