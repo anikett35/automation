@@ -130,6 +130,12 @@ describe('parse', () => {
 });
 
 describe('trims', () => {
+  it('drops WhatsApp bold marks from pasted details, also on a car already held', () => {
+    expect(parseKeyValueText('*Colour:* White\n*Interior:* Beige\n*Owner:* 2nd Owner'))
+      .toEqual({ exteriorColor: 'White', interiorColor: 'Beige', owners: '2nd Owner' });
+    expect(mergeDetails({ exteriorColor: '* White', insurance: '*comprehensive*' })).toEqual({ exteriorColor: 'White', insurance: 'comprehensive' });
+  });
+
   it('parses the trim select', () => expect(parseTrimOptions(FORM_HTML)).toEqual(TRIMS));
   it('matches make + model + variant (+ fuel)', () => {
     expect(matchTrim(TRIMS, { make: 'Maruti Suzuki', model: 'Ciaz', variant: 'ZXI' })?.trim.id).toBe(854);

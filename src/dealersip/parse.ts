@@ -77,7 +77,7 @@ export function parseKeyValueText(text: string): CarDetails {
     if (!m) continue;
     const key = KEY_ALIASES[m[1].trim().toLowerCase().replace(/\s+/g, '_')];
     if (!key) continue;
-    assignField(out, key, m[2]);
+    assignField(out, key, unmarked(m[2]));
   }
   return out;
 }
@@ -124,11 +124,16 @@ export function sanitizeDetails(value: unknown): CarDetails {
 }
 
 /** Later sources win; empty values never overwrite. Features are combined. */
+/** A pasted "*Colour:* White" leaves WhatsApp's bold marks in the value: they are not part of it. */
+const unmarked = (value: string) => value.replace(/^[\s*_~]+|[\s*_~]+$/g, '');
+
 export function mergeDetails(...parts: Array<CarDetails | null | undefined>): CarDetails {
   const out: CarDetails = {};
   for (const part of parts) {
     if (!part) continue;
-    for (const [key, value] of Object.entries(part) as Array<[keyof CarDetails, unknown]>) {
+    for (const [key, raw] of Object.entries(part) as Array<[keyof CarDetails, unknown]>) {
+      // Also cleans a car already held with the marks in it.
+      const value = typeof raw === 'string' ? unmarked(raw) : raw;
       if (value === undefined || value === null || value === '') continue;
       if (key === 'features') {
         out.features = Array.from(new Set([...(out.features ?? []), ...(value as string[])]));
