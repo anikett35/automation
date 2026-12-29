@@ -202,7 +202,9 @@ export function modelChoiceOptions(options: TrimOption[], d: CarDetails, limit =
     .filter((s) => id.make || s.overlap > 0)
     .sort((a, b) => b.overlap - a.overlap);
   if (scored.length === 0) return [];
-  return scored.slice(0, limit).map((s) => s.o);
+  // With trims of the named model there, the make's other models are left out (Seltos, not Sonet).
+  const named = scored.filter((s) => s.overlap > 0);
+  return (named.length ? named : scored).slice(0, limit).map((s) => s.o);
 }
 
 const PRICE_LINE = /\b(price|prise|prce|rate|offer|demand|asking|final|cost)\b/i;

@@ -168,6 +168,10 @@ export function rcUnavailable(rc: string): string {
 Send *done* later and RC ${rc} is checked again.`;
 }
 
+export function ownModel(name: string): string {
+  return `*${name}* is not in the Dealersip model list.\nIt goes to Facebook and Instagram with this name, not to the website. To list it on the website, add the model in Dealersip first.`;
+}
+
 export function modelKept(name: string): string {
   return `*Model kept as you chose:* ${name}\nIf the RC is right, send model: and the correct name.`;
 }

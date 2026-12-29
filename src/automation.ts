@@ -24,7 +24,7 @@ import {
   DealersipError, DealersipSessionExpiredError, type DealersipSession,
 } from './dealersip/client';
 import { carTitle, mergeDetails, missingFields, parseKeyValueText, type CarDetails, type RequiredField } from './dealersip/parse';
-import { matchTrim, parseTrimOptions, tokens } from './dealersip/trims';
+import { matchTrim, parseTrimOptions, tokens, type TrimOption } from './dealersip/trims';
 import { readCarMessages, type VisionImage, type VisionResult } from './dealersip/vision';
 import * as replies from './replies';
 import { badgeAsVariant, carsInBatch, differentCars, identify, modelChoiceOptions, parseDealerText, priceLooksWrong, spellLikeDealersip } from './conflicts';
@@ -77,6 +77,10 @@ export interface PendingCar {
   picked?: boolean;
   /** Dealer said "no number": post to Facebook / Instagram only, no website listing. */
   noNumber?: boolean;
+  /** "Other" was chosen for the model: the next model typed is the dealer's own name for it. */
+  otherModel?: boolean;
+  /** The car's model is not in the Dealersip list: posted under the typed name, not on the website. */
+  ownModel?: boolean;
 }
 
 interface StoredMessage {
@@ -174,6 +178,15 @@ export function stockRowFor(details: CarDetails, carName: string, stockNo: strin
     year: details.year, fuel: details.fuel, transmission: details.transmission, km: details.kilometers, owners: details.owners,
     colour: details.exteriorColor, price: details.price, status: 'Available', link, postedOn,
   };
+}
+
+/** True when some Dealersip trim carries every word of the typed model: then it is picked from the list. */
+function inTrimList(model: string | undefined, trims: TrimOption[]): boolean {
+  const words = tokens(model ?? '').filter((t) => !/^((19|20)\d{2}|petrol|diesel|cng|electric|ev|hybrid|mt|at|amt|manual|automatic|auto)$/.test(t));
+  return words.length === 0 || trims.some((o) => {
+    const named = tokens(o.name);
+    return words.every((w) => named.includes(w));
+  });
 }
 
 export function isDoneWord(text: string): boolean {
@@ -904,6 +917,11 @@ export class CarAutomation {
         notes.push(replies.modelKept(trim.trim.name));
       }
       const title = trim ? [details.year, trim.trim.name].filter(Boolean).join(' ') : carTitle(details);
+      // The dealer chose "Other" and typed a model Dealersip does not have. Asking again would go
+      // round for ever, so the typed name is used and the car goes to Facebook / Instagram only.
+      const typingOwn = !!held?.otherModel && typedModel;
+      const ownModel = !trim && (!!held?.ownModel || (typingOwn && !inTrimList(details.model, trimOptions)));
+      if (ownModel && !held?.ownModel) notes.push(replies.ownModel(carTitle(details)));
       // No RC and no VIN, and the dealer said so: post to Facebook / Instagram only (no website listing).
       // Remembered on the pending car: the "no number" text is only in the message that said it.
       // "no number" is an answer to the open RC / VIN question, so it is never "nothing new".
@@ -912,8 +930,8 @@ export class CarAutomation {
       const noNumber = !!held?.noNumber || saidNoNumber;
       // The website refuses a car without a VIN ("VIN is required"), even with its RC number.
       // "no number" = no VIN: such a car goes to Facebook / Instagram only.
-      const socialOnly = noNumber && !details.vin;
-      const missing = missingFields(details, !!trim).filter((f) => !(socialOnly && f === 'vin'));
+      const socialOnly = ownModel || (noNumber && !details.vin);
+      const missing = missingFields(details, !!trim || ownModel).filter((f) => !(socialOnly && f === 'vin'));
       // Client number: asked once per car, after the details, before the posting menu. Stored on the
       // car (Dealersip note, completion message). Never posted to website / Facebook / Instagram.
       let client = held?.client;
@@ -924,6 +942,9 @@ export class CarAutomation {
       const keep = (ask?: Ask): PendingCar => ({
         details, photoMessageIds: photoIds, askedAt: this.deps.now(), ask,
         ...(noNumber ? { noNumber: true } : {}),
+        ...(ownModel ? { ownModel: true } : {}),
+        // Kept until a model is typed: a price sent in between does not lose the choice.
+        ...((answer.other && held?.ask?.field === 'model') || (held?.otherModel && !typedModel) ? { otherModel: true } : {}),
         ...(client ? { client } : {}),
         ...(clientDone ? { clientDone: true } : {}),
         ...(trim && trim.score === 100 ? { trimId: trim.trim.id, trimName: trim.trim.name } : {}),
@@ -1034,7 +1055,7 @@ export class CarAutomation {
           kilometers: details.kilometers!, color: details.exteriorColor, rc: details.registration, link: null,
         });
         const socialNote = await this.postSocial(caption, socialPhotos, null, stockNumber, answer.channels ?? { facebook: true, instagram: true }, senderId(sender));
-        await this.deps.reply(sender, `*${title}*\n*Not listed on the website* (no ${details.registration ? 'VIN' : 'RC or VIN'}).${client ? `\n*Client:* ${client}` : ''}\n${socialNote ?? ''}`);
+        await this.deps.reply(sender, `*${title}*\n*Not listed on the website* (${ownModel ? 'model not in the Dealersip list' : details.registration ? 'no VIN' : 'no RC or VIN'}).${client ? `\n*Client:* ${client}` : ''}\n${socialNote ?? ''}`);
         await this.sendStoryCard(sender, details, trim?.trim.name ?? carTitle(details), socialPhotos, wasSent(socialNote));
         await this.recordStock(sender, stockRowFor(details, trim?.trim.name ?? carTitle(details), stockNumber, null, day.iso), socialPhotos);
         await this.store.del(keys.mode(sender.botPhoneId, sender.from)); // car posted: next message shows the menu

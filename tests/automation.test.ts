@@ -792,7 +792,7 @@ km: 66000`));
     await a.processBatch(sender);
     expect(created).toHaveLength(0);
     expect(replies[0]).toContain('is not in the Dealersip model list');
-    expect(replies[0]).toContain('Pick the closest model');
+    expect(replies[0]).toContain('choose *Other* and type it');
     expect(replies[0]).toContain('Maruti Suzuki Ciaz ZXI BSIV');
     expect(asked[0]).toContain('car_trim_854');
   });
@@ -1154,6 +1154,23 @@ describe('conversation flow', () => {
     expect(last().text).toContain('*Car:* Maruti Suzuki Ciaz ZXI BSIV');
     expect(last().text).toContain('*Price:* Rs 4,50,000');
     expect(last().text).toContain('*Kilometres:* 66,000 km');
+  });
+
+  it('a model Dealersip does not have: "Other", type it, and it is posted under that name, not asked again', async () => {
+    const unknown = { details: { make: 'Mahindra', model: 'Thar Roxx', year: 2024, exteriorColor: 'Black' }, carPhotoIndexes: [0], detailCardIndexes: [] };
+    const a = make({ askClient: true }, { read: (async () => unknown) as unknown as Deps['read'] });
+    await a.onMessage(event('o1', 'image', '📎 Image received'));
+    await say(a, 'o2', 'price: 15 lakh\nkm: 9000\ninterior: black');
+    expect(last().text).toContain('choose *Other* and type it');
+    await say(a, 'o3', '[Button Clicked: car_other | Other]', 'interactive');
+    expect(last().text).toContain('*Type the make, model and variant*');
+    await say(a, 'o4', 'Mahindra Thar Roxx');
+    expect(last().text).toContain('is not in the Dealersip model list.\nIt goes to Facebook and Instagram');
+    expect(last().text).toContain('*Client details?*');
+    expect(last().text).not.toContain('Send the RC number');
+    await say(a, 'o5', '2');
+    expect(last().text).toContain('*Not listed on the website* (model not in the Dealersip list)');
+    expect(created).toHaveLength(0);
   });
 
   it('client number: "1" then the number is stored on the car and shown in the completion, never posted', async () => {

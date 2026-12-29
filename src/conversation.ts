@@ -267,7 +267,7 @@ export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOpt
       return {
         ask: { field, choices: withOther(options.map((o) => ({ id: `car_trim_${o.id}`, title: o.name.length > 24 ? o.name.slice(0, 23) + '…' : o.name, description: o.name }))) },
         text: opts.modelGiven
-          ? `*"${opts.modelGiven}" is not in the Dealersip model list.*\nPick the closest model:`
+          ? `*"${opts.modelGiven}" is not in the Dealersip model list.*\nPick the right one. If yours is not here, choose *Other* and type it.`
           : '*Which exact model is it?*',
       };
     }
