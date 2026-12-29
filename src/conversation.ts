@@ -1,4 +1,5 @@
-// The dealer conversation: one question at a time, with options to tap (or reply with a number).
+// The dealer conversation: everything missing is asked in one message; a single detail is asked alone,
+// with options to tap (or reply with a number).
 //
 // The bot remembers what it asked (PendingCar.ask). The dealer's next message is first read as an
 // answer to that question: a tapped option, its number ("2"), or a plain answer ("54000",
@@ -12,7 +13,7 @@ import { normalizeRc } from './dealersip/rc';
 import type { TrimOption } from './dealersip/trims';
 import { rupees } from './replies';
 
-export type AskField = RequiredField | 'confirm' | 'change' | 'client' | 'clientNumber';
+export type AskField = RequiredField | 'many' | 'confirm' | 'change' | 'client' | 'clientNumber';
 
 export interface Choice {
   id: string;           // "car_..." so Wapkit's own flows never match it
@@ -51,6 +52,29 @@ const NOT_AN_ANSWER: Answer = { consumed: false };
 
 /** Order in which missing details are asked. */
 export const ASK_ORDER: RequiredField[] = ['model', 'price', 'kilometers', 'year', 'exteriorColor', 'interiorColor', 'vin'];
+
+/** The name and an example of each detail, for asking several in one message. */
+export const DETAIL_NAMES: Record<RequiredField, [string, string]> = {
+  model: ['Car model and variant', 'Alto 800 VXI'],
+  price: ['Price', '4.4 lakh'],
+  kilometers: ['Kilometres', '54000 km'],
+  year: ['Year', '2018 model'],
+  exteriorColor: ['Colour', 'white colour'],
+  interiorColor: ['Interior colour', 'black interior'],
+  vin: ['VIN (or write *no vin*)', 'no vin'],
+};
+
+/** Everything still missing, asked once: the dealer answers in one message, typed any way. */
+export function manyQuestion(fields: RequiredField[]): Question {
+  return {
+    ask: { field: 'many', choices: [] },
+    text: `*Send these in one message:*\n${fields.map((f) => `• ${DETAIL_NAMES[f][0]}`).join('\n')}\n\nExample: _${fields.map((f) => DETAIL_NAMES[f][1]).join(', ')}_`,
+  };
+}
+
+// Words that show a short message is about something else than the colour or the model asked for.
+const NOT_A_COLOUR = /\b(vin|rc|number|owner|petrol|diesel|cng|insurance|price|km|kms|yes|no|ok|okay|sir|wait|hi|hello)\b/i;
+const NOT_A_MODEL = /\b(vin|owner|insurance|price|km|kms|colou?r|interior)\b/i;
 
 const COLORS = ['White', 'Black', 'Silver', 'Grey', 'Red', 'Blue', 'Brown', 'Beige'];
 const INTERIOR = ['Black', 'Beige', 'Grey'];
@@ -141,7 +165,7 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
       // It must contain a real word ("Fortuner"), not just "54k" or "7.5 lakh".
       const words = raw.toLowerCase().match(/[a-z]{3,}/g) ?? [];
       const realWord = words.some((w) => !/^(km|kms|lakh|lakhs|lac|lacs|crore|thousand|only|rs|inr)$/.test(w));
-      if (raw.length <= 60 && !/\n/.test(raw) && realWord && !normalizeRc(raw)) return { consumed: true, details: { model: raw } };
+      if (raw.length <= 60 && !/\n/.test(raw) && realWord && !normalizeRc(raw) && !NOT_A_MODEL.test(raw)) return { consumed: true, details: { model: raw } };
       return NOT_AN_ANSWER;
     }
     case 'price':
@@ -156,7 +180,7 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
     }
     case 'exteriorColor':
     case 'interiorColor': {
-      const value = choice ? choice.title : /^[a-z][a-z ]{1,24}$/i.test(raw) && raw.split(/\s+/).length <= 3 ? titleCase(raw) : null;
+      const value = choice ? choice.title : /^[a-z][a-z ]{1,24}$/i.test(raw) && raw.split(/\s+/).length <= 3 && !NOT_A_COLOUR.test(raw) ? titleCase(raw) : null;
       return value ? { consumed: true, details: { [ask.field]: value } as CarDetails } : NOT_AN_ANSWER;
     }
     case 'vin': {

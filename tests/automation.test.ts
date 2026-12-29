@@ -399,7 +399,8 @@ describe('automation', () => {
     a.stop();
     await a.processBatch(sender);
     expect(created).toHaveLength(0);
-    expect(replies[0]).toContain('*What is the price?*'); // one question at a time, first missing: price
+    expect(replies[0]).toContain('*Send these in one message:*'); // everything missing, asked once
+    expect(replies[0]).toContain('• Price');
     expect(JSON.parse((await store.get(keys.pending(BOT, DEALER)))!).photoMessageIds).toEqual(['p1', 'p2']);
 
     const b = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
@@ -524,7 +525,7 @@ describe('automation', () => {
     await a.onMessage(event('ph1', 'image', '📎 Image received'));
     a.stop();
     await a.processBatch(sender, true);
-    expect(replies.at(-1)).toContain('*Which car is it?*');
+    expect(replies.at(-1)).toContain('• Car model and variant');
     expect(asked.at(-1)).toEqual([]);
   });
 
@@ -1102,16 +1103,14 @@ describe('conversation flow', () => {
     sent = []; created = []; reads = 0;
   });
 
-  it('photo + text -> price? -> km? -> interior (tap) -> summary -> "1" posts; answers need no AI', async () => {
+  it('photo + text -> one message for price and km -> interior (tap) -> summary -> "1" posts', async () => {
     const a = make();
     await a.onMessage(event('f1', 'image', '📎 Image received'));
     await say(a, 'f2', 'Ciaz 2014 black\nvin: MA3ERLF1S00424242');
-    expect(last().text).toContain('*What is the price?*');
+    expect(last().text).toContain('• Price\n• Kilometres\n• Interior colour');
     expect(reads).toBe(1);
 
-    await say(a, 'f3', '4.5 lakh');
-    expect(last().text).toContain('*How many kilometres has it run?*');
-    await say(a, 'f4', '66000');
+    await say(a, 'f3', '4.5 lakh, 66000 km');
     expect(last().text).toContain('*Interior colour?*');
     expect(last().choices).toEqual(['car_interior_black', 'car_interior_beige', 'car_interior_grey', 'car_other']);
     await say(a, 'f5', '[Button Clicked: car_interior_beige | Beige]', 'interactive');
@@ -1127,7 +1126,7 @@ describe('conversation flow', () => {
     expect(created).toHaveLength(1);
     expect(created[0]).toMatchObject({ trimId: 854, details: { price: 450000, kilometers: 66000, interiorColor: 'Beige', vin: 'MA3ERLF1S00424242' } });
     expect(last().text).toContain('*Car listed on the website*');
-    expect(reads).toBe(1); // only the first message needed the AI
+    expect(reads).toBe(2); // the car, and the one reply with price and km; taps need no AI
   });
 
   it('client number: "1" then the number is stored on the car and shown in the completion, never posted', async () => {
@@ -1385,6 +1384,36 @@ describe('conversation flow', () => {
     await say(a, 'n4', 'ramesh bhai');
     expect(last().text).toContain('*Type the client name and number*');
     expect(created).toHaveLength(0);
+  });
+
+  it('one reply can carry everything, "no vin" included', async () => {
+    const a = make({ askClient: false });
+    await a.onMessage(event('e1', 'image', '📎 Image received'));
+    await say(a, 'e2', 'Ciaz 2014 black\ninterior: beige');
+    expect(last().text).toContain('VIN (or write *no vin*)');
+    await say(a, 'e3', '4.5 lakh, 66000 km, no vin');
+    expect(last().text).toContain('*Not listed on the website*');
+  });
+
+  it('an unreadable reply with numbers is asked again, an auto-reply with a phone number is not', async () => {
+    const a = make();
+    await a.onMessage(event('g1', 'image', '📎 Image received'));
+    await say(a, 'g2', 'Ciaz 2014 black\nvin: MA3ERLF1S00484848\ninterior: beige');
+    const before = sent.length;
+    await say(a, 'g3', '440000 54000');
+    expect(sent.length).toBe(before + 1);
+    expect(last().text).toContain('*Send these in one message:*');
+    await say(a, 'g4', 'Thanks! Call 9876543210');
+    expect(sent.length).toBe(before + 1);
+  });
+
+  it('words about something else are not saved as the colour or the model', () => {
+    const colour = { field: 'interiorColor' as const, choices: [] };
+    expect(interpretAnswer(colour, 'no vin').consumed).toBe(false);
+    expect(interpretAnswer(colour, 'second owner').consumed).toBe(false);
+    expect(interpretAnswer(colour, 'Tan').consumed).toBe(true);
+    expect(interpretAnswer({ field: 'model', choices: [] }, 'price 4 lakh').consumed).toBe(false);
+    expect(interpretAnswer({ field: 'model', choices: [] }, 'Swift VXI').consumed).toBe(true);
   });
 
   it('Change -> Price -> new price -> summary again -> "haan" posts the corrected price', async () => {

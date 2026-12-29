@@ -99,7 +99,7 @@ export function menu(): string {
 }
 
 export function sellStart(): string {
-  return '*Sell a car*\nSend the photos and details of the car, then send *done*.\nTo drop this car, send *cancel*.';
+  return '*Sell a car*\n1. Send photos of one car.\n2. Send price and km in one message, example: _4.4 lakh, 54000 km_\n3. Send *done*.\n\nTo drop this car, send *cancel*.';
 }
 
 export function buyAsk(): string {

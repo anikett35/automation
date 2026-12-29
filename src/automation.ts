@@ -36,7 +36,7 @@ import { storyCaption } from './story';
 import { toInstagramJpeg } from './instagram-image';
 import { savePhotos, type StockPhoto, listingPhotos, markStockSold, requestWapkitSync, sheetEnabled, soldCommand, upsertStockRow, type StockRow } from './sheet';
 import {
-  ASK_ORDER, changeQuestion, clientNumberQuestion, clientQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
+  ASK_ORDER, DETAIL_NAMES, manyQuestion, changeQuestion, clientNumberQuestion, clientQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
   type Ask, type Choice, type Question,
 } from './conversation';
 import { choosePlate, findRcInText, lookupRc, normalizeRc, rcDetails, type RcInfo } from './dealersip/rc';
@@ -46,6 +46,8 @@ const TEXT_TYPES = new Set(['text', 'interactive', 'button']);
 
 const LOCK_MS = 5 * 60_000;
 const DONE_GRACE_MS = 4_000;
+/** A typed reply to an open question is read this soon: photos are waited for longer. */
+const ANSWER_WAIT_MS = 3_000;
 /** Wapkit sends a message again after 1 minute when this server was still waking up. */
 const LATE_MESSAGES_MS = 75_000;
 const BATCH_TTL_MS = 2 * 24 * 3600_000;
@@ -343,7 +345,7 @@ export class CarAutomation {
       log.info('answer_queued', { leadId: sender.leadId, field: held.ask.field });
       return 'queued';
     }
-    this.schedule(sender, this.cfg.batchIdleMs);
+    this.schedule(sender, held?.ask && TEXT_TYPES.has(message.type) ? ANSWER_WAIT_MS : this.cfg.batchIdleMs);
     // Instant "received" once per car, only for messages that look like a car (a photo, "key: value"
     // details, an RC number or a car make): an auto-reply bot's "Thanks for your message" gets none.
     // Mid-conversation (a question is open) the next question is the answer, so no "Received".
@@ -747,7 +749,9 @@ export class CarAutomation {
       let vision: VisionResult = { details: {}, carPhotoIndexes: [], detailCardIndexes: [] };
       if (downloaded.length > 0 || texts.some((t) => !onlyKeyValueLines(t) && !isNoNumberWord(t))) {
         const images: VisionImage[] = downloaded.map((d, index) => ({ index, bytes: d.bytes, mimeType: d.mimeType }));
-        vision = await this.deps.read({ texts, images, model: this.cfg.visionModel || undefined });
+        // After "send these in one message", the AI is told what was asked, to place bare numbers.
+        const askedFor = pending?.ask?.field === 'many' ? missingFields(pending.details, !!pending.trimId).map((f) => DETAIL_NAMES[f][0]) : undefined;
+        vision = await this.deps.read({ texts, images, model: this.cfg.visionModel || undefined, ...(askedFor ? { asked: askedFor } : {}) });
       }
 
       const session = this.deps.openDealersip(await this.getSession());
@@ -899,7 +903,8 @@ export class CarAutomation {
       // No RC and no VIN, and the dealer said so: post to Facebook / Instagram only (no website listing).
       // Remembered on the pending car: the "no number" text is only in the message that said it.
       // "no number" is an answer to the open RC / VIN question, so it is never "nothing new".
-      const saidNoNumber = texts.some((t) => isNoNumberWord(t));
+      // Also as one part of a line: "4.4 lakh, 54000 km, no vin".
+      const saidNoNumber = texts.some((t) => t.split(/[\n,;]+/).some(isNoNumberWord));
       const noNumber = !!held?.noNumber || saidNoNumber;
       // The website refuses a car without a VIN ("VIN is required"), even with its RC number.
       // "no number" = no VIN: such a car goes to Facebook / Instagram only.
@@ -928,7 +933,10 @@ export class CarAutomation {
       // A car-like message (photo, details, RC, make) during an open question gets the question again;
       // an auto-reply bot's text does not.
       const carLike = imageMessages.length > 0 || texts.some((t) => looksLikeCar('text', t));
-      const nothingNew = !!held && !asked && !answer.any && !saidNoNumber && !(held.ask && carLike) && sameJson(held.details, details) && sameJson(held.photoMessageIds, photoIds);
+      // A short reply with numbers to "send these in one message" that could not be read is asked
+      // again, never ignored. A phone number in it means an auto-reply, which gets no answer.
+      const triedToAnswer = held?.ask?.field === 'many' && texts.some((t) => t.length <= 60 && /\d/.test(t) && !/\d{10}/.test(t));
+      const nothingNew = !!held && !asked && !answer.any && !saidNoNumber && !triedToAnswer && !(held.ask && carLike) && sameJson(held.details, details) && sameJson(held.photoMessageIds, photoIds);
       if (missing.length > 0 && (nothingFound || nothingNew)) {
         await this.store.lshift(batchKey, ids.length);
         for (const id of ids) await this.store.del(keys.message(id));
@@ -942,13 +950,16 @@ export class CarAutomation {
       let question: Question | null = null;
       const lastField = held?.ask?.field;
       if (answer.changeField) question = questionFor(answer.changeField, { modelOptions: modelChoiceOptions(trimOptions, details, 9), modelGiven: details.model });
-      else if (answer.other && lastField && lastField !== 'confirm' && lastField !== 'change' && lastField !== 'client' && lastField !== 'clientNumber') question = questionFor(lastField, { noChoices: true });
+      else if (answer.other && lastField && lastField !== 'many' && lastField !== 'confirm' && lastField !== 'change' && lastField !== 'client' && lastField !== 'clientNumber') question = questionFor(lastField, { noChoices: true });
       else if (answer.action === 'change') question = changeQuestion();
       else if (missing.length > 0) {
         const field = ASK_ORDER.find((f) => missing.includes(f))!;
         // Same question still open after "Other": keep asking it without options.
         const typing = lastField === field && held?.ask?.choices.length === 0;
-        question = questionFor(field, { rc: details.registration, modelOptions: field === 'model' ? modelChoiceOptions(trimOptions, details, 9) : [], modelGiven: details.model ? carTitle(details) : undefined, noChoices: typing && field !== 'model' && field !== 'price' && field !== 'kilometers' && field !== 'year' && field !== 'vin' });
+        const modelOptions = field === 'model' ? modelChoiceOptions(trimOptions, details, 9) : [];
+        // Several typed details are asked together. A list of models to tap is asked on its own.
+        if (missing.length > 1 && modelOptions.length === 0) question = manyQuestion(ASK_ORDER.filter((f) => missing.includes(f)));
+        else question = questionFor(field, { rc: details.registration, modelOptions, modelGiven: details.model ? carTitle(details) : undefined, noChoices: typing && field !== 'model' && field !== 'price' && field !== 'kilometers' && field !== 'year' && field !== 'vin' });
       }
       if (question) {
         await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(keep(question.ask)), { ttlMs: PENDING_TTL_MS });

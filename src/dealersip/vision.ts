@@ -109,7 +109,7 @@ Return ONLY a JSON object, no prose:
   "plate": string|null,  // the number plate of THIS car, e.g. "MH12AB1234"
   ${DETAILS_SCHEMA}
 }
-For a details_card: copy every value written on it. For a car_photo: fill only exteriorColor (and make if the badge is clearly readable); leave the rest null.
+For a details_card: copy every value written on it. For a car_photo: fill only exteriorColor, interiorColor when the seats inside are clearly visible, and make if the badge is clearly readable; leave the rest null.
 plate: only when this car's own number plate is fully and clearly readable (Indian format, e.g. MH 12 AB 1234 or 22 BH 1234 AA). Never guess a character; null if any part is unclear, covered or if it is another car in the background.
 Use null for anything not shown. Never invent price, VIN or kilometers.`;
 
@@ -170,7 +170,7 @@ export function parseImageReading(obj: Record<string, unknown>): ImageReading {
  * details override both. Images the model cannot classify are treated as car photos.
  */
 export async function readCarMessages(
-  input: { texts: string[]; images: VisionImage[]; model?: string },
+  input: { texts: string[]; images: VisionImage[]; model?: string; asked?: string[] },
   provider?: VisionProvider,
   // A caller that gives its own provider gets no backup unless it gives one too.
   backup?: VisionProvider | null,
@@ -217,7 +217,7 @@ export async function readCarMessages(
   // Runs while the photos are read. A failure must not crash the process: the typed "key: value"
   // details still work without it.
   const textReading: Promise<CarDetails> = text
-    ? askEither(TEXT_PROMPT, text).then((r) => { answered++; return sanitizeDetails(r.details); }).catch((error) => { lastError = error; return {}; })
+    ? askEither(TEXT_PROMPT, input.asked?.length ? `The dealer was just asked for: ${input.asked.join(', ')}.\nTheir reply:\n${text}` : text).then((r) => { answered++; return sanitizeDetails(r.details); }).catch((error) => { lastError = error; return {}; })
     : Promise.resolve({});
   for (let i = 0; i < input.images.length; i += 6) {
     readings.push(...(await Promise.all(input.images.slice(i, i + 6).map(readOne))));
