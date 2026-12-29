@@ -214,7 +214,7 @@ export interface Question {
 }
 
 /** The single question for `field`. `modelOptions`: Dealersip trims to pick from. */
-export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOption[]; modelGiven?: string; noChoices?: boolean } = {}): Question {
+export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOption[]; modelGiven?: string; noChoices?: boolean; rc?: string } = {}): Question {
   const plain = (text: string): Question => ({ ask: { field, choices: [] }, text });
   const withOther = (choices: Choice[]) => [...choices, { id: 'car_other', title: 'Other' }];
   if (opts.noChoices) {
@@ -255,6 +255,7 @@ export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOpt
     case 'interiorColor':
       return { ask: { field, choices: withOther(INTERIOR.map((c) => ({ id: `car_interior_${c.toLowerCase()}`, title: c }))) }, text: '*Interior colour?*' };
     case 'vin':
+      if (opts.rc) return plain(`*Send the VIN (chassis number)*\nRC ${opts.rc} is noted, but the website also needs the VIN. It is on the RC book and the insurance paper.\n\nNo VIN now? Type *no vin* and the car goes to Facebook and Instagram only (not on the website).`);
       return plain('*Send the RC number or the VIN*\nexample: MH12AB1234\nWith the RC number, model, year and VIN are filled automatically.\n\nNo RC or VIN yet? Type *no number* and the car goes to Facebook and Instagram only (not on the website).');
   }
 }
@@ -268,7 +269,7 @@ export const CHANNEL_CHOICES: Record<string, Channels> = {
 };
 
 /** `socialOnly`: a car without RC or VIN cannot go on the website, so the website is not offered. */
-export function confirmQuestion(socialOnly = false): Question {
+export function confirmQuestion(socialOnly = false, hasRc = false): Question {
   if (socialOnly) {
     return {
       // "2" posts everywhere and "3" cancels, the same as in the question with the website.
@@ -277,7 +278,7 @@ export function confirmQuestion(socialOnly = false): Question {
         { id: 'car_all', title: 'Facebook + Instagram' },
         { id: 'car_cancel', title: 'Cancel' },
       ] },
-      text: '*Where do you want to post this car?*\nNo RC or VIN, so it does not go on the website.',
+      text: `*Where do you want to post this car?*\nNo ${hasRc ? 'VIN' : 'RC or VIN'}, so it does not go on the website.`,
     };
   }
   return {

@@ -1154,25 +1154,40 @@ describe('conversation flow', () => {
     expect(last().text).toContain('does not go on the website');
   });
 
-  it('an RC number alone is enough for the website when the RC service is down; not posted twice', async () => {
+  it('asks for the VIN when only the RC number is known: the website refuses a car without it', async () => {
     const down = async (_s: unknown, rc: string) => ({ rc, found: false, temporary: true, error: 'service down' });
     const a = make({ askClient: false }, { lookupRc: down as unknown as Deps['lookupRc'] });
     const car = 'Ciaz 2014 black\nrc: MH12AB1234\nprice: 4.5 lakh\nkm: 66000\ninterior: beige';
     await a.onMessage(event('v1', 'image', '📎 Image received'));
     await say(a, 'v2', car);
-    expect(last().text).not.toContain('*Send the RC number or the VIN*');
-    expect(last().text).toContain('Ready to post');
-    expect(last().choices).not.toContain('car_fb');
-    await say(a, 'v3', '2');
+    expect(last().text).toContain('*Send the VIN (chassis number)*');
+    expect(created).toHaveLength(0);
+    await say(a, 'v3', 'MA3ERLF1S00313131');
+    await say(a, 'v4', '2');
     expect(created).toHaveLength(1);
-    expect(created[0].details.registration).toBe('MH12AB1234');
-    expect(created[0].details.vin).toBeUndefined();
+    expect(created[0].details).toMatchObject({ registration: 'MH12AB1234', vin: 'MA3ERLF1S00313131' });
+  });
 
-    await a.onMessage(event('v4', 'image', '📎 Image received'));
-    await say(a, 'v5', car);
-    await say(a, 'v6', '2');
-    expect(created).toHaveLength(1);
-    expect(sent.map((m) => m.text).join('\n')).toContain('(RC MH12AB1234) is already on the website');
+  it('posts to Facebook and Instagram only when there is an RC number but no VIN', async () => {
+    const down = async (_s: unknown, rc: string) => ({ rc, found: false, temporary: true, error: 'service down' });
+    const a = make({ askClient: false }, { lookupRc: down as unknown as Deps['lookupRc'] });
+    await a.onMessage(event('s1', 'image', '📎 Image received'));
+    await say(a, 's2', 'Ciaz 2014 black\nrc: MH12AB1234\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    expect(last().text).toContain('*no vin*');
+    await say(a, 's3', 'no vin');
+    expect(last().text).toContain('No VIN, so it does not go on the website');
+    await say(a, 's4', '2');
+    expect(created).toHaveLength(0);
+    expect(sent.map((m) => m.text).join('\n')).toContain('*Not listed on the website* (no VIN).');
+  });
+
+  it('tells the dealer why the website refused a car', async () => {
+    const create = async () => { throw new DealersipError('Dealersip rejected the listing: VIN is required'); };
+    const a = make({ askClient: false }, { create: create as unknown as Deps['create'] });
+    await a.onMessage(event('x1', 'image', '📎 Image received'));
+    await say(a, 'x2', 'Ciaz 2014 black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige\nvin: MA3ERLF1S00323232');
+    await say(a, 'x3', '2');
+    expect(last().text).toContain('The website said: VIN is required');
   });
 
   it('the RC warning is said once and posting is announced', async () => {
@@ -1182,7 +1197,7 @@ describe('conversation flow', () => {
       : { rc, found: false, temporary: true, error: 'service down' });
     const a = make({ askClient: false }, { lookupRc: lookup as unknown as Deps['lookupRc'] });
     await a.onMessage(event('w1', 'image', '📎 Image received'));
-    await say(a, 'w2', 'Ciaz 2014 black\nrc: MH12AB1234\nprice: 4.5 lakh\nkm: 66000');
+    await say(a, 'w2', 'Ciaz 2014 black\nrc: MH12AB1234\nvin: MA3ERLF1S00343434\nprice: 4.5 lakh\nkm: 66000');
     expect(last().text).toContain('*RC check not available right now*');
     await say(a, 'w3', 'interior: beige');
     expect(last().text).toContain('Ready to post');
@@ -1201,7 +1216,7 @@ describe('conversation flow', () => {
       : { rc, found: false, temporary: true, error: 'service down' });
     const a = make({ askClient: false }, { lookupRc: lookup as unknown as Deps['lookupRc'] });
     await a.onMessage(event('m1', 'image', '📎 Image received'));
-    await say(a, 'm2', 'rc: MH12AB1234\nmodel: Maruti Suzuki Baleno DELTA (CVT)\nyear: 2019\ncolor: Black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    await say(a, 'm2', 'rc: MH12AB1234\nvin: MA3ERLF1S00353535\nmodel: Maruti Suzuki Baleno DELTA (CVT)\nyear: 2019\ncolor: Black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
     expect(last().choices[1]).toBe('car_trim_362');
     await say(a, 'm3', '2'); // the dealer picks a model while the RC service is down
     up = true;

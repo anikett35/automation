@@ -196,6 +196,11 @@ export function isNoNumberWord(text: string): boolean {
   return /^\s*(no (rc|number|vin|no)|without (number|rc|vin)|social only|no number yet)\s*[.!]*\s*$/i.test(text);
 }
 
+/** Whether the Facebook / Instagram note says the post went out. */
+function wasSent(socialNote: string | null): boolean {
+  return !!socialNote && !socialNote.includes('not sent');
+}
+
 /** True when a text is only "key: value" lines (the AI is not needed to read it). */
 function onlyKeyValueLines(text: string): boolean {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -589,9 +594,8 @@ export class CarAutomation {
   }
 
   /** Status-ready photo + text, sent after a successful Facebook / Instagram post. Skipped on failure. */
-  private async sendStoryCard(sender: Sender, details: CarDetails, trimName: string, photos: FacebookPhoto[], socialNote: string | null): Promise<void> {
-    if (!this.deps.replyImage || !this.cfg.mediaBaseUrl || photos.length === 0) return;
-    if (!socialNote || socialNote.includes('not sent')) return;
+  private async sendStoryCard(sender: Sender, details: CarDetails, trimName: string, photos: FacebookPhoto[], posted: boolean): Promise<void> {
+    if (!posted || !this.deps.replyImage || !this.cfg.mediaBaseUrl || photos.length === 0) return;
     try {
       const first = photos[0];
       if (!first.messageId) return;
@@ -875,10 +879,10 @@ export class CarAutomation {
       // "no number" is an answer to the open RC / VIN question, so it is never "nothing new".
       const saidNoNumber = texts.some((t) => isNoNumberWord(t));
       const noNumber = !!held?.noNumber || saidNoNumber;
-      // The website accepts a car with its RC number alone, so the VIN is asked only when there is
-      // no RC number either. Without both, "no number" means Facebook / Instagram only.
-      const socialOnly = noNumber && !details.vin && !details.registration;
-      const missing = missingFields(details, !!trim).filter((f) => !(f === 'vin' && (socialOnly || details.registration)));
+      // The website refuses a car without a VIN ("VIN is required"), even with its RC number.
+      // "no number" = no VIN: such a car goes to Facebook / Instagram only.
+      const socialOnly = noNumber && !details.vin;
+      const missing = missingFields(details, !!trim).filter((f) => !(socialOnly && f === 'vin'));
       // Client number: asked once per car, after the details, before the posting menu. Stored on the
       // car (Dealersip note, completion message). Never posted to website / Facebook / Instagram.
       let client = held?.client;
@@ -922,7 +926,7 @@ export class CarAutomation {
         const field = ASK_ORDER.find((f) => missing.includes(f))!;
         // Same question still open after "Other": keep asking it without options.
         const typing = lastField === field && held?.ask?.choices.length === 0;
-        question = questionFor(field, { modelOptions: field === 'model' ? modelChoiceOptions(trimOptions, details, 9) : [], modelGiven: details.model ? carTitle(details) : undefined, noChoices: typing && field !== 'model' && field !== 'price' && field !== 'kilometers' && field !== 'year' && field !== 'vin' });
+        question = questionFor(field, { rc: details.registration, modelOptions: field === 'model' ? modelChoiceOptions(trimOptions, details, 9) : [], modelGiven: details.model ? carTitle(details) : undefined, noChoices: typing && field !== 'model' && field !== 'price' && field !== 'kilometers' && field !== 'year' && field !== 'vin' });
       }
       if (question) {
         await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(keep(question.ask)), { ttlMs: PENDING_TTL_MS });
@@ -949,7 +953,7 @@ export class CarAutomation {
       // (or "done" on the summary), or confirmation is switched off.
       const confirmed = answer.action === 'post' || (asked && lastField === 'confirm') || !this.cfg.confirmBeforePost;
       if (!confirmed) {
-        const q = confirmQuestion(socialOnly);
+        const q = confirmQuestion(socialOnly, !!details.registration);
         await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(keep(q.ask)), { ttlMs: PENDING_TTL_MS });
         await this.store.lshift(batchKey, ids.length);
         await this.deps.ask(sender, replies.readyToPost({
@@ -989,11 +993,11 @@ export class CarAutomation {
         const stockNumber = `NONUM${day.compact}${String(this.deps.now() % 100000).padStart(5, '0')}`;
         const caption = carCaption({
           trimName: trim?.trim.name ?? carTitle(details), year: details.year, price: details.price!,
-          kilometers: details.kilometers!, color: details.exteriorColor, link: null,
+          kilometers: details.kilometers!, color: details.exteriorColor, rc: details.registration, link: null,
         });
         const socialNote = await this.postSocial(caption, socialPhotos, null, stockNumber, answer.channels ?? { facebook: true, instagram: true }, senderId(sender));
-        await this.deps.reply(sender, `*${title}*\n*Not listed on the website* (no RC or VIN).${client ? `\n*Client:* ${client}` : ''}\n${socialNote ?? ''}`);
-        await this.sendStoryCard(sender, details, trim?.trim.name ?? carTitle(details), socialPhotos, socialNote);
+        await this.deps.reply(sender, `*${title}*\n*Not listed on the website* (no ${details.registration ? 'VIN' : 'RC or VIN'}).${client ? `\n*Client:* ${client}` : ''}\n${socialNote ?? ''}`);
+        await this.sendStoryCard(sender, details, trim?.trim.name ?? carTitle(details), socialPhotos, wasSent(socialNote));
         await this.recordStock(sender, stockRowFor(details, trim?.trim.name ?? carTitle(details), stockNumber, null, day.iso), socialPhotos);
         await this.store.del(keys.mode(sender.botPhoneId, sender.from)); // car posted: next message shows the menu
         log.info('social_only_posted', { leadId, photos: socialPhotos.length });
@@ -1093,7 +1097,7 @@ export class CarAutomation {
         color: details.exteriorColor, rc: details.registration, pid, uploaded, photos: photoIds.length, link, client,
         notes: [...notes.filter((n) => !n.startsWith('*From RC')), ...(socialNote ? [socialNote] : [])],
       }));
-      await this.sendStoryCard(sender, details, trim!.trim.name, fbPhotos, socialNote);
+      await this.sendStoryCard(sender, details, trim!.trim.name, fbPhotos, true);
       await this.recordStock(sender, stockRowFor(details, trim!.trim.name, stockNumber, link, day.iso));
       await this.store.del(keys.mode(sender.botPhoneId, sender.from)); // car posted: next message shows the menu
       log.info('listed', { leadId, pid, trimId: trim!.trim.id, photos: uploaded });
@@ -1105,7 +1109,9 @@ export class CarAutomation {
         return;
       }
       log.error('listing_failed', { leadId, error, detail: error instanceof DealersipError ? error.detail : undefined });
-      await this.deps.reply(sender, replies.systemError())
+      // When the website says why it refused the car, the dealer is told, not just "system problem".
+      const refused = error instanceof DealersipError ? /rejected the listing: (.+)/.exec(error.message)?.[1] : undefined;
+      await this.deps.reply(sender, refused ? replies.websiteRefused(refused) : replies.systemError())
         .catch(() => {});
     } finally {
       if ((await this.store.get(lockKey)) === token) await this.store.del(lockKey);

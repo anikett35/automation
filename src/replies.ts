@@ -110,6 +110,10 @@ export function cancelled(): string {
   return '*Cancelled*\n\nThis car was dropped. Send the next car any time.';
 }
 
+export function websiteRefused(reason: string): string {
+  return `*Not listed on the website*\nThe website said: ${reason}\nSend the missing or correct detail, then *done*. No need to send the photos again.`;
+}
+
 export function systemError(): string {
   return '*Not listed: system problem*\n\nPlease send *done* in a few minutes to try again.\nNo need to send the photos again.';
 }
@@ -161,8 +165,7 @@ export function photosNotUsed(count: number, label: string): string {
 
 export function rcUnavailable(rc: string): string {
   return `*RC check not available right now* (government service is down).
-No problem: answer the questions and your car is posted with RC ${rc}. VIN is not needed.
-Send *done* later to check the RC again.`;
+The website needs the VIN (chassis number). Send the VIN, or send *done* later and RC ${rc} is checked again.`;
 }
 
 export function modelKept(name: string): string {
