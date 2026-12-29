@@ -12,7 +12,7 @@ import { parseMessageReceived, verifySignature, WapkitClient, type MessageReceiv
 import { mergeDetails, missingFields, parseIndianNumber, parseKeyValueText } from '../src/dealersip/parse';
 import { matchTrim, parseTrimOptions, type TrimOption } from '../src/dealersip/trims';
 import { choosePlate, findRcInText, makeFromTrim, normalizeRc, parseRcResponse, rcDetails } from '../src/dealersip/rc';
-import { parseImageReading, readCarMessages, type VisionProvider } from '../src/dealersip/vision';
+import { backupProvider, parseImageReading, readCarMessages, type VisionProvider } from '../src/dealersip/vision';
 import { buildPurchaseFields, DealersipError, DealersipSessionExpiredError, extractToken, listingUrl, keepAlive, normalizeSessionCookie } from '../src/dealersip/client';
 import { CarAutomation, type Deps, type Sender } from '../src/automation';
 import { interpretAnswer, numberedOptions, parseClient, questionFor, tappedChoice } from '../src/conversation';
@@ -134,6 +134,23 @@ describe('trims', () => {
     expect(parseKeyValueText('*Colour:* White\n*Interior:* Beige\n*Owner:* 2nd Owner'))
       .toEqual({ exteriorColor: 'White', interiorColor: 'Beige', owners: '2nd Owner' });
     expect(mergeDetails({ exteriorColor: '* White', insurance: '*comprehensive*' })).toEqual({ exteriorColor: 'White', insurance: 'comprehensive' });
+  });
+
+  it('reads with the backup AI when the main one fails', async () => {
+    const down = { provider: 'nvidia', model: 'm', client: { chat: { completions: { create: vi.fn(async () => { throw new Error('503 unavailable'); }) } } } } as unknown as VisionProvider;
+    const create = vi.fn(async () => ({ choices: [{ message: { content: '{"kind":"details_card","details":{"year":2019}}' } }] }));
+    const up = { provider: 'gemini', model: 'g', client: { chat: { completions: { create } } } } as unknown as VisionProvider;
+    const images = [{ index: 0, bytes: new Uint8Array([1]), mimeType: 'image/jpeg' }];
+    const result = await readCarMessages({ texts: [], images }, down, up);
+    expect(result.details.year).toBe(2019);
+    expect(result.failed).toBeFalsy();
+    expect((await readCarMessages({ texts: [], images }, down)).failed).toBe(true);
+  });
+
+  it('has a backup only when a second key is set', () => {
+    expect(backupProvider({ provider: 'nvidia' }, {})).toBeNull();
+    expect(backupProvider({ provider: 'nvidia' }, { GEMINI_API_KEY: 'k' })).toMatchObject({ provider: 'gemini', model: 'gemini-3.5-flash-lite' });
+    expect(backupProvider({ provider: 'gemini' }, { AI_PROVIDER: 'nvidia', AI_API_KEY: 'k' })).toMatchObject({ provider: 'nvidia' });
   });
 
   it('parses the trim select', () => expect(parseTrimOptions(FORM_HTML)).toEqual(TRIMS));

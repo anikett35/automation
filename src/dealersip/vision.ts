@@ -6,6 +6,8 @@
 //   (default: openai when OPENAI_API_KEY is set, else AI_PROVIDER)
 //   key: OPENAI_API_KEY for openai, else AI_API_KEY (or GEMINI_API_KEY for gemini)
 //   VISION_MODEL overrides the per-provider default below.
+//   Backup: with GEMINI_API_KEY set as well, a call the main provider fails goes to Gemini
+//   (BACKUP_VISION_MODEL overrides its model). When Gemini is the main one, NVIDIA is the backup.
 // Each image is read in its own call: several vision models accept only one image per request.
 
 import OpenAI from 'openai';
@@ -47,7 +49,7 @@ const DEFAULT_MODELS: Record<string, string> = {
   nvidia: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
   openrouter: 'openai/gpt-4o',
   groq: 'meta-llama/llama-4-scout-17b-16e-instruct',
-  gemini: 'gemini-2.5-flash',
+  gemini: 'gemini-3.5-flash-lite',
 };
 
 export interface VisionProvider {
@@ -66,6 +68,19 @@ export function visionProvider(env: Record<string, string | undefined> = process
   // VISION_MODEL wins. AI_MODEL is usually a text-only model, so it is not reused here.
   const model = (env.VISION_MODEL || env.DEALERSIP_VISION_MODEL) || DEFAULT_MODELS[provider];
   return { provider, model, client: new OpenAI({ apiKey, baseURL: BASE_URLS[provider], maxRetries: 1, timeout: 60_000 }) };
+}
+
+function client(provider: string, apiKey: string): OpenAI {
+  return new OpenAI({ apiKey, baseURL: BASE_URLS[provider], maxRetries: 1, timeout: 60_000 });
+}
+
+/** The second AI service, used when the main one fails a call. Null when no second key is set. */
+export function backupProvider(primary: Pick<VisionProvider, 'provider'>, env: Record<string, string | undefined> = process.env): VisionProvider | null {
+  const build = (provider: string, apiKey: string | undefined): VisionProvider | null => (apiKey
+    ? { provider, model: env.BACKUP_VISION_MODEL || DEFAULT_MODELS[provider], client: client(provider, apiKey) }
+    : null);
+  if (primary.provider !== 'gemini') return build('gemini', env.GEMINI_API_KEY);
+  return env.AI_PROVIDER?.toLowerCase() === 'nvidia' ? build('nvidia', env.AI_API_KEY) : null;
 }
 
 const DETAILS_SCHEMA = `"details": {
@@ -156,9 +171,27 @@ export function parseImageReading(obj: Record<string, unknown>): ImageReading {
  */
 export async function readCarMessages(
   input: { texts: string[]; images: VisionImage[]; model?: string },
-  provider: VisionProvider = visionProvider(),
+  provider?: VisionProvider,
+  // A caller that gives its own provider gets no backup unless it gives one too.
+  backup?: VisionProvider | null,
 ): Promise<VisionResult> {
-  const p = input.model ? { ...provider, model: input.model } : provider;
+  const main = provider ?? visionProvider();
+  const p = input.model ? { ...main, model: input.model } : main;
+  const second = backup !== undefined ? backup : provider ? null : backupProvider(main);
+  // Once the main service fails a call, the calls after it go straight to the backup.
+  let mainDown = false;
+  const askEither = async (system: string, content: unknown, opts: { timeoutMs?: number; maxRetries?: number } = {}) => {
+    if (!second) return ask(p, system, content, opts);
+    if (!mainDown) {
+      try {
+        return await ask(p, system, content, opts);
+      } catch (error) {
+        mainDown = true;
+        log.warn('ai_backup_used', { provider: p.provider, backup: second.provider, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return ask(second, system, content, opts);
+  };
   const readings: Array<{ index: number; reading: ImageReading }> = [];
   let answered = 0;
   let lastError: unknown;
@@ -167,7 +200,7 @@ export async function readCarMessages(
     const b64 = Buffer.from(image.bytes).toString('base64');
     try {
       // 40 s, no retry: a slow photo is still uploaded, it just adds no details.
-      const obj = await ask(p, IMAGE_PROMPT, [
+      const obj = await askEither(IMAGE_PROMPT, [
         { type: 'text', text: 'Classify and read this image.' },
         { type: 'image_url', image_url: { url: `data:${image.mimeType || 'image/jpeg'};base64,${b64}` } },
       ], { timeoutMs: 40_000, maxRetries: 0 });
@@ -183,7 +216,7 @@ export async function readCarMessages(
   // Runs while the photos are read. A failure must not crash the process: the typed "key: value"
   // details still work without it.
   const textReading: Promise<CarDetails> = text
-    ? ask(p, TEXT_PROMPT, text).then((r) => { answered++; return sanitizeDetails(r.details); }).catch((error) => { lastError = error; return {}; })
+    ? askEither(TEXT_PROMPT, text).then((r) => { answered++; return sanitizeDetails(r.details); }).catch((error) => { lastError = error; return {}; })
     : Promise.resolve({});
   for (let i = 0; i < input.images.length; i += 6) {
     readings.push(...(await Promise.all(input.images.slice(i, i + 6).map(readOne))));
