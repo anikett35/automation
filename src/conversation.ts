@@ -267,7 +267,19 @@ export const CHANNEL_CHOICES: Record<string, Channels> = {
   car_all: { facebook: true, instagram: true },
 };
 
-export function confirmQuestion(): Question {
+/** `socialOnly`: a car without RC or VIN cannot go on the website, so the website is not offered. */
+export function confirmQuestion(socialOnly = false): Question {
+  if (socialOnly) {
+    return {
+      // "2" posts everywhere and "3" cancels, the same as in the question with the website.
+      ask: { field: 'confirm', choices: [
+        { id: 'car_fb', title: 'Facebook only' },
+        { id: 'car_all', title: 'Facebook + Instagram' },
+        { id: 'car_cancel', title: 'Cancel' },
+      ] },
+      text: '*Where do you want to post this car?*\nNo RC or VIN, so it does not go on the website.',
+    };
+  }
   return {
     ask: { field: 'confirm', choices: [
       { id: 'car_web', title: 'Website only' },

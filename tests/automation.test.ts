@@ -1,3 +1,4 @@
+import { parseDealerText } from '../src/conflicts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -187,7 +188,8 @@ describe('vision', () => {
     expect(r.carPhotoIndexes).toEqual([0]);
 
     const failing = { provider: 't', model: 'm', client: { chat: { completions: { create: vi.fn(async () => { throw new Error('AI down'); }) } } } } as unknown as VisionProvider;
-    await expect(readCarMessages({ texts: ['Maruti Baleno 2016'], images: [] }, failing)).resolves.toMatchObject({ details: {} });
+    await expect(readCarMessages({ texts: ['Maruti Baleno 2016'], images: [] }, failing)).resolves.toMatchObject({ details: {}, failed: true });
+    expect(r.failed).toBeUndefined();
   });
 });
 
@@ -303,6 +305,14 @@ describe('automation', () => {
       expect(await say(a, 'Thank you for contacting us')).toBe('ignored');
       await vi.waitFor(() => expect(ai).toEqual([false]));
       expect(replies).toEqual([]);
+      a.stop();
+    });
+
+    it('hi writes the "AI off" tag again even when it was written a moment ago', async () => {
+      const a = make();
+      await say(a, 'hi');
+      await say(a, 'hi');
+      expect(ai).toEqual([false, false]);
       a.stop();
     });
 
@@ -438,9 +448,48 @@ describe('automation', () => {
     const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }));
     expect(await a.onMessage(event('d1', 'text', 'done'))).toBe('done');
     a.stop();
+    // First it waits: photos sent while this server was waking up arrive a minute later.
+    await a.processBatch(sender, true);
+    a.stop();
+    expect(replies).toEqual([]);
     await a.processBatch(sender, true);
     expect(replies.at(-1)).toContain('*Nothing new to check.*');
     expect(await store.smembers(keys.active)).toEqual([]);
+  });
+
+  // The dealer's own message of 2026-12-28, sent while the AI key was refused (403).
+  const SCORPIO = '_*Mahindra*_\n_*Scorpio S11  MH 2W 140*_\n_*🚗. Modal.16/02/2022*_\n_🕹️Transmission.. manual*_\n_*⚓...Owner.. 1st*_\n_*⛽... Diesel*_\n_🛣️...84000 kms company record running*_\n_🚗.. insurance Laps*_\n_🛰️ MH 31..No.*_ \nPrice.14 lakh offer 🫴';
+
+  it('reads a dealer message written in plain words, without AI', () => {
+    expect(parseDealerText(SCORPIO)).toEqual({ make: 'Mahindra', model: 'Scorpio S11 MH 2W 140', year: 2022, kilometers: 84000, price: 1400000, fuel: 'Diesel', transmission: 'manual', owners: '1st' });
+    const site = [{ id: 1, name: 'Audi A3 PREMIUM' }, { id: 2, name: 'Mahindra Scorpio S11' }, { id: 3, name: 'Mahindra Scorpio S11 MH 2W 140 Diesel' }];
+    expect(matchTrim(site, parseDealerText(SCORPIO))?.trim.id).toBe(3);
+    expect(parseDealerText('2019 Maruti Suzuki Swift VXI 1.2 L petrol\n45,000 km, white colour\n5.75 lakh')).toMatchObject({ make: 'Maruti Suzuki', model: 'Swift VXI 1.2 L petrol', year: 2019, kilometers: 45000, price: 575000, exteriorColor: 'white' });
+    for (const text of ['Hi', 'Thank you for contacting Honda service', 'call me at 9876543210', 'EMI 14000, loan 5 lakh', '']) expect(parseDealerText(text), text).toEqual({});
+  });
+
+  it('keeps the typed details when the AI is down, and never offers cars of another make', async () => {
+    const down = async () => ({ details: {}, carPhotoIndexes: [0], detailCardIndexes: [], failed: true, parts: [{ source: 'photo', index: 0, details: {} }, { source: 'text', details: {} }] });
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [] }, { read: down as unknown as Deps['read'] }));
+    await a.onMessage(event('sc0', 'text', SCORPIO));
+    await a.onMessage(event('sc1', 'image', '📎 Image received'));
+    a.stop();
+    await a.processBatch(sender, true);
+    const said = replies.at(-1)!;
+    expect(said).toContain('Scorpio');
+    expect(said).toContain('Rs 14,00,000');
+    expect(said).toContain('84,000 km');
+    expect(said).toContain('could not be read automatically');
+    expect(said).not.toMatch(/Audi|Ciaz/);
+  });
+
+  it('photos only and no AI: asks for the car name instead of listing the first models A-Z', async () => {
+    const a = new CarAutomation(cfg(), store, deps({ details: {}, carPhotoIndexes: [0] }));
+    await a.onMessage(event('ph1', 'image', '📎 Image received'));
+    a.stop();
+    await a.processBatch(sender, true);
+    expect(replies.at(-1)).toContain('*Which car is it?*');
+    expect(asked.at(-1)).toEqual([]);
   });
 
   it('a corrected model drops the old variant', async () => {
@@ -1097,6 +1146,19 @@ describe('conversation flow', () => {
     await say(a, 'n3', 'no number');
     expect(last().text).not.toContain('*Send the RC number or the VIN*');
     expect(last().text).toMatch(/Ready to post|Facebook/);
+    // The website is impossible without RC or VIN, so it is not offered.
+    expect(last().choices).toEqual(['car_fb', 'car_all', 'car_cancel']);
+    expect(last().text).toContain('does not go on the website');
+  });
+
+  it('a car without RC or VIN can still be cancelled with "3"', async () => {
+    const a = make({ askClient: false });
+    await a.onMessage(event('q1', 'image', '📎 Image received'));
+    await say(a, 'q2', 'Ciaz 2014 black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    await say(a, 'q3', 'no number');
+    await say(a, 'q4', '3');
+    expect(created).toEqual([]);
+    expect(last().text).toMatch(/cancel/i);
   });
 
   it('a car that is not on the website gives its own photos to the stock sheet', async () => {

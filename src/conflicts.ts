@@ -1,7 +1,7 @@
 // Real-world conflicts between cars: two cars in one batch, a new car while another is held,
 // an RC number that belongs to a different car, and prices that cannot be right.
 
-import type { CarDetails } from './dealersip/parse';
+import { parseIndianNumber, type CarDetails } from './dealersip/parse';
 import { tokens, type TrimOption } from './dealersip/trims';
 
 const MAKE_ALIASES: Record<string, string> = {
@@ -77,13 +77,62 @@ export function modelChoices(options: TrimOption[], d: CarDetails, limit = 8): s
 /** Same, with the Dealersip trim ids (for a pick list). */
 export function modelChoiceOptions(options: TrimOption[], d: CarDetails, limit = 8): TrimOption[] {
   const id = identify(d);
+  if (!id) return []; // nothing known about the car: the start of the A-Z list (Audi A3...) helps nobody
   const words = tokens(d.model ?? '').filter((t) => !MAKE_ALIASES[t] && !IGNORE.has(t) && !DESCRIPTIVE.test(t));
   const sameMake = options.filter((o) => !id?.make || tokens(o.name).some((w) => MAKE_ALIASES[w] === id.make));
   // Closest first: most typed model words in the trim name. A model not in Dealersip still gets
   // the same make's trims, so the dealer can pick the nearest one and the car still posts.
   const scored = sameMake
     .map((o) => ({ o, overlap: words.filter((w) => tokens(o.name).includes(w)).length }))
+    .filter((s) => id.make || s.overlap > 0)
     .sort((a, b) => b.overlap - a.overlap);
   if (scored.length === 0) return [];
   return scored.slice(0, limit).map((s) => s.o);
+}
+
+const PRICE_LINE = /\b(price|rate|offer|demand|asking|final|cost)\b/i;
+const NOT_THE_PRICE = /showroom|on[\s-]?road|emi|down\s*payment|loan|new\s+car|insurance/i;
+
+/**
+ * Reads the way dealers really write, without AI: "*Mahindra*", "Scorpio S11 MH 2W 140",
+ * "Modal.16/02/2022", "84000 kms", "Owner.. 1st", "Price.14 lakh offer". Used when the AI reader gave
+ * nothing. Returns {} unless at least two facts about a car are found, so a greeting is never a car.
+ */
+export function parseDealerText(text: string): CarDetails {
+  const out: CarDetails = {};
+  // Bold / italic marks, emoji and dotted separators are decoration.
+  const lines = String(text ?? '').split(/\r?\n/)
+    .map((l) => l.replace(/[*_~]/g, ' ').replace(/[^\p{L}\p{N}\s.,/+()&:-]/gu, ' ').replace(/\.{2,}/g, ' ').replace(/([a-z])\.(?=\d)/gi, '$1 ').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  lines.forEach((line, i) => {
+    const words = line.split(' ');
+    const makeOf = (w: string | undefined) => MAKE_ALIASES[(w ?? '').toLowerCase()];
+    const at = words.findIndex((w) => makeOf(w));
+    if (at >= 0 && !out.make && words.length <= 12) {
+      let end = at + 1;
+      while (end < words.length && makeOf(words[end]) === makeOf(words[at])) end++;
+      out.make = words.slice(at, end).join(' ');
+      // The model follows the make, or stands on the next line when the make has its own line.
+      const next = lines[i + 1] ?? '';
+      const rest = words.slice(end).join(' ') || (next.split(' ').length <= 8 ? next : '');
+      if (/[a-z]/i.test(rest) && !/\b(kms?|owner|price|insurance|transmission)\b/i.test(rest)) out.model = rest;
+    }
+    const year = line.match(/\b((?:19|20)\d{2})\b/);
+    if (!out.year && year && (/\b(mod[ae]l|year|mfg|reg\w*)\b/i.test(line) || /\d{1,2}[/-]\d{1,2}[/-](19|20)\d{2}/.test(line) || i <= 2)) {
+      const y = Number(year[1]);
+      if (y >= 1980 && y <= new Date().getFullYear() + 1) out.year = y;
+    }
+    const km = line.match(/(\d[\d,.]*\s*k?)\s*(?:kms?|kilomet\w*)\b/i);
+    if (!out.kilometers && km) out.kilometers = parseIndianNumber(km[1]);
+    const amount = line.match(/\d[\d,.]*\s*(?:lakhs?|lacs?|crores?|cr)\b/i)?.[0]
+      ?? (PRICE_LINE.test(line) ? line.match(/\d[\d,.]{4,}/)?.[0] : undefined);
+    if (!out.price && amount && !NOT_THE_PRICE.test(line)) out.price = parseIndianNumber(amount);
+    out.fuel ??= line.match(/\b(petrol|diesel|cng|electric|hybrid)\b/i)?.[1];
+    out.transmission ??= line.match(/\b(manual|automatic)\b/i)?.[1];
+    if (/\bowner/i.test(line)) out.owners ??= line.match(/\b(1st|2nd|3rd|[4-9]th|first|second|third)\b/i)?.[1];
+    if (/\bcolou?r\b/i.test(line)) out.exteriorColor ??= line.match(/\b(white|black|silver|grey|gray|red|blue|brown|beige|green|orange|yellow|gold)\b/i)?.[1];
+  });
+  for (const key of Object.keys(out) as Array<keyof CarDetails>) if (out[key] === undefined) delete out[key];
+  const facts = [out.make, out.year, out.kilometers, out.price].filter(Boolean).length;
+  return facts >= 2 ? out : {};
 }

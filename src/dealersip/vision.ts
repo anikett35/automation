@@ -9,6 +9,7 @@
 // Each image is read in its own call: several vision models accept only one image per request.
 
 import OpenAI from 'openai';
+import { log } from '../log';
 import { mergeDetails, sanitizeDetails, type CarDetails } from './parse';
 import { normalizeRc } from './rc';
 
@@ -27,6 +28,8 @@ export interface VisionResult {
   detailCardIndexes: number[];
   /** Number plates read from car photos (normalized, one per photo that showed one). */
   plates?: string[];
+  /** The AI service answered none of the calls (key refused, service down): nothing was read. */
+  failed?: boolean;
   /** What each source said on its own, to spot two different cars in one batch. */
   parts?: Array<{ source: 'photo' | 'card' | 'text'; index?: number; details: CarDetails }>;
 }
@@ -157,6 +160,8 @@ export async function readCarMessages(
 ): Promise<VisionResult> {
   const p = input.model ? { ...provider, model: input.model } : provider;
   const readings: Array<{ index: number; reading: ImageReading }> = [];
+  let answered = 0;
+  let lastError: unknown;
   // Images are read 6 at a time (one call each, NVIDIA takes 15-40 s per call).
   const readOne = async (image: VisionImage): Promise<{ index: number; reading: ImageReading }> => {
     const b64 = Buffer.from(image.bytes).toString('base64');
@@ -166,8 +171,10 @@ export async function readCarMessages(
         { type: 'text', text: 'Classify and read this image.' },
         { type: 'image_url', image_url: { url: `data:${image.mimeType || 'image/jpeg'};base64,${b64}` } },
       ], { timeoutMs: 40_000, maxRetries: 0 });
+      answered++;
       return { index: image.index, reading: parseImageReading(obj) };
-    } catch {
+    } catch (error) {
+      lastError = error;
       // An unreadable image is still uploaded as a photo; it just adds no details.
       return { index: image.index, reading: { kind: 'car_photo', details: {} } };
     }
@@ -176,13 +183,15 @@ export async function readCarMessages(
   // Runs while the photos are read. A failure must not crash the process: the typed "key: value"
   // details still work without it.
   const textReading: Promise<CarDetails> = text
-    ? ask(p, TEXT_PROMPT, text).then((r) => sanitizeDetails(r.details)).catch(() => ({}))
+    ? ask(p, TEXT_PROMPT, text).then((r) => { answered++; return sanitizeDetails(r.details); }).catch((error) => { lastError = error; return {}; })
     : Promise.resolve({});
   for (let i = 0; i < input.images.length; i += 6) {
     readings.push(...(await Promise.all(input.images.slice(i, i + 6).map(readOne))));
   }
 
   const textDetails = await textReading;
+  const failed = answered === 0 && lastError !== undefined;
+  if (lastError !== undefined) log[failed ? 'error' : 'warn']('ai_reader_failed', { provider: p.provider, model: p.model, answered, images: input.images.length, error: lastError });
 
   const photos = readings.filter((r) => r.reading.kind === 'car_photo');
   const cards = readings.filter((r) => r.reading.kind === 'details_card');
@@ -190,6 +199,7 @@ export async function readCarMessages(
     details: mergeDetails(...photos.map((r) => r.reading.details), ...cards.map((r) => r.reading.details), textDetails),
     carPhotoIndexes: photos.map((r) => r.index),
     detailCardIndexes: cards.map((r) => r.index),
+    ...(failed ? { failed: true } : {}),
     plates: photos.map((r) => r.reading.plate).filter((p): p is string => !!p),
     parts: [
       ...photos.map((r) => ({ source: 'photo' as const, index: r.index, details: r.reading.details })),

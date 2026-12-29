@@ -27,7 +27,7 @@ import { carTitle, mergeDetails, missingFields, parseKeyValueText, type CarDetai
 import { matchTrim, parseTrimOptions, tokens } from './dealersip/trims';
 import { readCarMessages, type VisionImage, type VisionResult } from './dealersip/vision';
 import * as replies from './replies';
-import { carsInBatch, differentCars, identify, modelChoiceOptions, priceLooksWrong } from './conflicts';
+import { carsInBatch, differentCars, identify, modelChoiceOptions, parseDealerText, priceLooksWrong } from './conflicts';
 import { carCaption, facebookEnabled, type FacebookPhoto } from './facebook';
 import { makeEnabled, sendToMake, type MakePayload } from './make';
 import type { Channels } from './conversation';
@@ -46,6 +46,8 @@ const TEXT_TYPES = new Set(['text', 'interactive', 'button']);
 
 const LOCK_MS = 5 * 60_000;
 const DONE_GRACE_MS = 4_000;
+/** Wapkit sends a message again after 1 minute when this server was still waking up. */
+const LATE_MESSAGES_MS = 75_000;
 const BATCH_TTL_MS = 2 * 24 * 3600_000;
 const PENDING_TTL_MS = 2 * 24 * 3600_000;
 
@@ -278,7 +280,7 @@ export class CarAutomation {
     }
 
     // Menu: with no car open, the dealer first chooses Sell (car posting) or Buy (buyer done reply).
-    if (isGreetingWord(text)) await this.switchAi(sender, false); // before the menu goes out
+    if (isGreetingWord(text)) await this.switchAi(sender, false, true); // before the menu goes out
     if (!carOpen && !isDoneWord(text)) {
       if (mode === 'menu') {
         if (/^\s*(1|sell(\s+(a|my)\s+car)?)\s*[.!]*\s*$/i.test(text)) {
@@ -343,13 +345,16 @@ export class CarAutomation {
     return 'queued';
   }
 
-  /** Sets who answers in this chat. Never throws: a failed call is tried again on the next message. */
-  private async switchAi(sender: Sender, on: boolean): Promise<void> {
+  /**
+   * Sets who answers in this chat. Never throws: a failed call is tried again on the next message.
+   * `force`: write the tag even when it was written minutes ago, as someone may have removed it in the inbox.
+   */
+  private async switchAi(sender: Sender, on: boolean, force = false): Promise<void> {
     if (!this.deps.setAi) return;
     const key = keys.ai(sender.botPhoneId, sender.from);
     const wanted = on ? 'on' : 'off';
     try {
-      if ((await this.store.get(key)) === wanted) return;
+      if (!force && (await this.store.get(key)) === wanted) return;
       if (on) await this.store.sadd(keys.aiOn, senderId(sender)); // first: aiTick must find it after a crash
       await this.deps.setAi(sender, on);
       await this.store.set(key, wanted, { ttlMs: AI_STATE_TTL_MS });
@@ -654,6 +659,11 @@ export class CarAutomation {
         // "done" with nothing to read (the photos never reached the bot, or were already handled):
         // answer it, never leave "Checking your car now" without a follow-up.
         if (asked && !pending) {
+          if (await this.store.set(keys.late(botPhoneId, from), '1', { nx: true, ttlMs: 5 * 60_000 })) {
+            this.schedule(sender, LATE_MESSAGES_MS, true);
+            log.info('done_waits_for_late_messages', { leadId });
+            return;
+          }
           await this.store.del(keys.acked(botPhoneId, from));
           await this.store.srem(keys.active, senderId(sender));
           await this.deps.reply(sender, replies.nothingReceived());
@@ -716,7 +726,9 @@ export class CarAutomation {
 
       // What this batch says, source by source. Typed "key: value" lines win inside the text part.
       const parts = (vision.parts ?? []).filter((p) => p.source !== 'text');
-      const textPart = mergeDetails((vision.parts ?? []).find((p) => p.source === 'text')?.details, keyValue);
+      const aiText = (vision.parts ?? []).find((p) => p.source === 'text')?.details;
+      const plainText = hasCarInfo(aiText ?? {}) ? null : mergeDetails(...texts.map(parseDealerText));
+      const textPart = mergeDetails(plainText, aiText, keyValue);
       parts.push({ source: 'text', details: textPart });
 
       // Conflict 1: two different cars in one batch (e.g. a Kia card and a Harrier text).
@@ -732,6 +744,7 @@ export class CarAutomation {
 
       // Conflict 2: a different car while another one waits for details. The new car wins.
       const notes: string[] = [];
+      if (vision.failed && downloaded.length > 0) notes.push(replies.photosNotRead());
       let held = pending;
       // The waiting car is never dropped silently: the new car's messages are set aside, and the dealer
       // finishes the waiting car with "done" (post it) or "cancel" (drop it), then sends the next car.
@@ -775,6 +788,7 @@ export class CarAutomation {
         this.cfg.dealersip.defaultInteriorColor ? { interiorColor: this.cfg.dealersip.defaultInteriorColor } : null,
         held?.details,
         vision.details,
+        plainText,
         fromRc,
         keyValue,
         answer.details,
@@ -903,7 +917,7 @@ export class CarAutomation {
       // (or "done" on the summary), or confirmation is switched off.
       const confirmed = answer.action === 'post' || (asked && lastField === 'confirm') || !this.cfg.confirmBeforePost;
       if (!confirmed) {
-        const q = confirmQuestion();
+        const q = confirmQuestion(socialOnly);
         await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(keep(q.ask)), { ttlMs: PENDING_TTL_MS });
         await this.store.lshift(batchKey, ids.length);
         await this.deps.ask(sender, replies.readyToPost({
