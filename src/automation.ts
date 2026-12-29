@@ -607,8 +607,8 @@ export class CarAutomation {
       const url = await this.photoLink(first.messageId, 'original');
       const caption = storyCaption({
         title: [details.year, trimName].filter(Boolean).join(' '),
-        price: details.price, kilometers: details.kilometers, fuel: details.fuel,
-        owners: details.owners, insurance: details.insurance, registration: details.registration,
+        kilometers: details.kilometers, fuel: details.fuel,
+        owners: details.owners, insurance: details.insurance,
       });
       await this.deps.replyImage(sender, url, caption);
       log.info('story_card_sent', { leadId: sender.leadId });
