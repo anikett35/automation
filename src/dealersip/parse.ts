@@ -65,19 +65,29 @@ const KEY_ALIASES: Record<string, keyof CarDetails> = {
   reg: 'registration', registration: 'registration', rc: 'registration', number: 'registration',
   rc_no: 'registration', rc_number: 'registration', reg_no: 'registration', registration_no: 'registration', vehicle_no: 'registration', car_no: 'registration',
   owner: 'owners', owners: 'owners',
-  insurance: 'insurance',
+  insurance: 'insurance', insur: 'insurance', insu: 'insurance',
   notes: 'notes', features: 'notes',
 };
 
 /** Reads "key: value" lines. Accepts ":", "=", "–", "—" or "-" as separator, and a leading bullet. Unknown keys are ignored. */
 export function parseKeyValueText(text: string): CarDetails {
   const out: CarDetails = {};
+  let carName = '';
   for (const line of String(text ?? '').split(/\r?\n/)) {
-    const m = line.match(/^[\s▪•●◦*·\-]*([a-zA-Z][a-zA-Z _]{0,20}?)\s*[:=–—-]\s*(.+?)\s*$/);
+    // ":-" is one separator ("Insur :- Lapsed").
+    const m = line.match(/^[\s▪•●◦*·\-]*([a-zA-Z][a-zA-Z _]{0,20}?)\s*(?::\s*-|[:=–—-])\s*(.+?)\s*$/);
     if (!m) continue;
-    const key = KEY_ALIASES[m[1].trim().toLowerCase().replace(/\s+/g, '_')];
+    const label = m[1].trim().toLowerCase().replace(/\s+/g, '_');
+    if (label === 'car_name') { carName = unmarked(m[2]); continue; }
+    const key = KEY_ALIASES[label];
     if (!key) continue;
     assignField(out, key, unmarked(m[2]));
+  }
+  // "Car name - Maruti Suzuki Alto" with "Car model - 800 VXI" is one model written over two lines.
+  if (carName) {
+    const said = new Set(carName.toLowerCase().split(/\s+/));
+    const more = (out.model ?? '').split(/\s+/).filter((w) => w && !said.has(w.toLowerCase()));
+    out.model = [carName, ...more].join(' ');
   }
   return out;
 }

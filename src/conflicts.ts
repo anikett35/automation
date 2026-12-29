@@ -36,13 +36,46 @@ export function identify(d: CarDetails | null | undefined): CarIdentity | null {
   return { make, model, label: label || 'car' };
 }
 
+/** The model names Dealersip lists: the first word after the make ("alto", "swift", "xuv700"). */
+function modelNames(trims: TrimOption[]): string[] {
+  return [...new Set(trims.map((o) => tokens(o.name).find((t) => !MAKE_ALIASES[t] && !IGNORE.has(t) && !DESCRIPTIVE.test(t))))]
+    .filter((t): t is string => !!t);
+}
+
+function isModelName(word: string, names: string[]): boolean {
+  return names.some((n) => n === word || (word.length >= 3 && n.startsWith(word)) || (n.length >= 3 && word.startsWith(n)));
+}
+
+/** "800" and "Alto" are one car ("Alto 800"): one of the words is no model by itself and a trim carries both. */
+function partsOfOneName(a: string, b: string, trims: TrimOption[]): boolean {
+  const names = modelNames(trims);
+  const partOnly = (w: string) => /^\d+$/.test(w) || !isModelName(w, names);
+  return (partOnly(a) || partOnly(b)) && trims.some((o) => {
+    const words = tokens(o.name);
+    return words.includes(a) && words.includes(b);
+  });
+}
+
+/** A badge read off a photo ("VXI") is not a model name: it is the variant. */
+export function badgeAsVariant<T extends { source: string; details: CarDetails }>(parts: T[], trims: TrimOption[]): T[] {
+  const names = modelNames(trims);
+  if (names.length === 0) return parts;
+  return parts.map((p) => {
+    if (p.source !== 'photo' || !p.details.model) return p;
+    const model = identify(p.details)?.model;
+    if (model && isModelName(model, names)) return p;
+    const { model: badge, ...rest } = p.details;
+    return { ...p, details: { ...rest, variant: rest.variant ?? badge } };
+  });
+}
+
 /** True when the two clearly name different cars (different make, or same make and different model). */
-export function differentCars(a: CarIdentity | null, b: CarIdentity | null): boolean {
+export function differentCars(a: CarIdentity | null, b: CarIdentity | null, trims: TrimOption[] = []): boolean {
   if (!a || !b) return false;
   if (a.make && b.make && a.make !== b.make) return true;
   if (a.model && b.model && !(a.model.startsWith(b.model) || b.model.startsWith(a.model))) {
     // Same make (or one unknown): different model words mean a different car.
-    return !!(a.make || b.make);
+    return !!(a.make || b.make) && !partsOfOneName(a.model, b.model, trims);
   }
   return false;
 }
@@ -51,13 +84,13 @@ export function differentCars(a: CarIdentity | null, b: CarIdentity | null): boo
  * Distinct cars named in one batch, or [] when it is one car. Photos only count when the AI read
  * both make and model from them (a badge alone is too weak to block a listing).
  */
-export function carsInBatch(parts: Array<{ source: 'photo' | 'card' | 'text'; details: CarDetails }>): CarIdentity[] {
+export function carsInBatch(parts: Array<{ source: 'photo' | 'card' | 'text'; details: CarDetails }>, trims: TrimOption[] = []): CarIdentity[] {
   const found: CarIdentity[] = [];
   for (const p of parts) {
     if (p.source === 'photo' && !(p.details.make && p.details.model)) continue;
     const id = identify(p.details);
     if (!id) continue;
-    if (!found.some((f) => !differentCars(f, id))) found.push(id);
+    if (!found.some((f) => !differentCars(f, id, trims))) found.push(id);
   }
   return found.length > 1 ? found : [];
 }

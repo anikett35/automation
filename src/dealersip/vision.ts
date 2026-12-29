@@ -85,7 +85,7 @@ export function backupProvider(primary: Pick<VisionProvider, 'provider'>, env: R
 
 const DETAILS_SCHEMA = `"details": {
     "make": string|null,          // brand, e.g. "Maruti Suzuki", "Kia", "Ford"
-    "model": string|null,         // model only, e.g. "Ciaz", "Seltos", "Figo Freestyle"
+    "model": string|null,         // model name only, e.g. "Ciaz", "Alto 800"; a badge like "VXI" or "ZXI" is the variant
     "variant": string|null,       // trim, e.g. "ZXI", "HTX+", "Titanium +"
     "fuel": string|null,          // Petrol | Diesel | CNG | Electric | Hybrid
     "transmission": string|null,  // Manual | Automatic

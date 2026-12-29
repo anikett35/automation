@@ -130,7 +130,7 @@ export function carWaiting(openTitle: string, newTitle: string): string {
 export function mixedCars(names: string[]): string {
   return [
     '*Two different cars found*',
-    `This batch has photos or details of: ${names.join(' and ')}.\nNothing was listed.`,
+    `This batch has photos or details of: ${names.join(' and ')}.\nNothing was listed. Send the photos again.`,
     '*Please send one car at a time:*\n1. Photos of one car\n2. Its details (or rc: number)\n3. *done*\n\nWait for the reply, then send the next car.',
   ].join('\n\n');
 }
@@ -165,7 +165,7 @@ export function photosNotUsed(count: number, label: string): string {
 
 export function rcUnavailable(rc: string): string {
   return `*RC check not available right now* (government service is down).
-The website needs the VIN (chassis number). Send the VIN, or send *done* later and RC ${rc} is checked again.`;
+Send *done* later and RC ${rc} is checked again.`;
 }
 
 export function modelKept(name: string): string {

@@ -235,7 +235,7 @@ export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOpt
       if (options.length === 0) {
         return plain(opts.modelGiven
           ? `*Which model is it?*\n"${opts.modelGiven}" is not in the Dealersip model list.\nType the exact model and variant, or add it in Dealersip first.`
-          : '*Which car is it?*\nType the make, model and variant, example: Maruti Suzuki Baleno Delta\nOr send the RC number.');
+          : `*Which car is it?*\nType the make, model and variant, example: Maruti Suzuki Baleno Delta${opts.rc ? '' : '\nOr send the RC number.'}`);
       }
       return {
         ask: { field, choices: withOther(options.map((o) => ({ id: `car_trim_${o.id}`, title: o.name.length > 24 ? o.name.slice(0, 23) + '…' : o.name, description: o.name }))) },
@@ -255,7 +255,7 @@ export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOpt
     case 'interiorColor':
       return { ask: { field, choices: withOther(INTERIOR.map((c) => ({ id: `car_interior_${c.toLowerCase()}`, title: c }))) }, text: '*Interior colour?*' };
     case 'vin':
-      if (opts.rc) return plain(`*Send the VIN (chassis number)*\nRC ${opts.rc} is noted, but the website also needs the VIN. It is on the RC book and the insurance paper.\n\nNo VIN now? Type *no vin* and the car goes to Facebook and Instagram only (not on the website).`);
+      if (opts.rc) return plain(`*Send the VIN (chassis number)*\nRC ${opts.rc} is noted, but the website also needs the VIN. It is on the RC book and the insurance paper.\n\nNo VIN now? Type *no vin* to post on Facebook and Instagram (not on the website).`);
       return plain('*Send the RC number or the VIN*\nexample: MH12AB1234\nWith the RC number, model, year and VIN are filled automatically.\n\nNo RC or VIN yet? Type *no number* and the car goes to Facebook and Instagram only (not on the website).');
   }
 }
@@ -268,19 +268,7 @@ export const CHANNEL_CHOICES: Record<string, Channels> = {
   car_all: { facebook: true, instagram: true },
 };
 
-/** `socialOnly`: a car without RC or VIN cannot go on the website, so the website is not offered. */
-export function confirmQuestion(socialOnly = false, hasRc = false): Question {
-  if (socialOnly) {
-    return {
-      // "2" posts everywhere and "3" cancels, the same as in the question with the website.
-      ask: { field: 'confirm', choices: [
-        { id: 'car_fb', title: 'Facebook only' },
-        { id: 'car_all', title: 'Facebook + Instagram' },
-        { id: 'car_cancel', title: 'Cancel' },
-      ] },
-      text: `*Where do you want to post this car?*\nNo ${hasRc ? 'VIN' : 'RC or VIN'}, so it does not go on the website.`,
-    };
-  }
+export function confirmQuestion(): Question {
   return {
     ask: { field: 'confirm', choices: [
       { id: 'car_web', title: 'Website only' },
@@ -291,21 +279,24 @@ export function confirmQuestion(socialOnly = false, hasRc = false): Question {
   };
 }
 
+/** A car without a VIN is posted as soon as the client step is answered: the dealer is told first. */
+const POSTS_NEXT = '\n\nAfter this the car is posted on Facebook and Instagram. Type *cancel* to stop.';
+
 /** Asked once per car, before the posting menu: add the client's number or skip. */
-export function clientQuestion(): Question {
+export function clientQuestion(postsNext = false): Question {
   return {
     ask: { field: 'client', choices: [
       { id: 'car_client_add', title: 'Add name and number' },
       { id: 'car_client_skip', title: 'Skip' },
     ] },
-    text: '*Client details?*\nAdd the client name and number for your own record. It is not shown in any post.',
+    text: `*Client details?*\nAdd the client name and number for your own record. It is not shown in any post.${postsNext ? POSTS_NEXT : ''}`,
   };
 }
 
-export function clientNumberQuestion(): Question {
+export function clientNumberQuestion(postsNext = false): Question {
   return {
     ask: { field: 'clientNumber', choices: [] },
-    text: '*Type the client name and number*\nExample: Ramesh 98XXXXXXXX\n\nReply *2* to cancel (car continues without a client).',
+    text: `*Type the client name and number*\nExample: Ramesh 98XXXXXXXX\n\nReply *2* to continue without a client.${postsNext ? POSTS_NEXT : ''}`,
   };
 }
 

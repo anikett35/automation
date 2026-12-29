@@ -1,4 +1,4 @@
-import { parseDealerText } from '../src/conflicts';
+import { badgeAsVariant, carsInBatch, parseDealerText } from '../src/conflicts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1184,10 +1184,9 @@ describe('conversation flow', () => {
     expect(last().text).toContain('*Send the RC number or the VIN*');
     await say(a, 'n3', 'no number');
     expect(last().text).not.toContain('*Send the RC number or the VIN*');
-    expect(last().text).toMatch(/Ready to post|Facebook/);
-    // The website is impossible without RC or VIN, so it is not offered.
-    expect(last().choices).toEqual(['car_fb', 'car_all', 'car_cancel']);
-    expect(last().text).toContain('does not go on the website');
+    // The website is impossible without RC or VIN: posted at once, nothing to choose.
+    expect(last().choices).toEqual([]);
+    expect(last().text).toContain('*Not listed on the website*');
   });
 
   it('asks for the VIN when only the RC number is known: the website refuses a car without it', async () => {
@@ -1210,10 +1209,9 @@ describe('conversation flow', () => {
     await a.onMessage(event('s1', 'image', '📎 Image received'));
     await say(a, 's2', 'Ciaz 2014 black\nrc: MH12AB1234\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
     expect(last().text).toContain('*no vin*');
-    await say(a, 's3', 'no vin');
-    expect(last().text).toContain('No VIN, so it does not go on the website');
-    await say(a, 's4', '2');
+    await say(a, 's3', 'no vin'); // posted at once: no "where to post" question
     expect(created).toHaveLength(0);
+    expect(last().choices).toEqual([]);
     expect(sent.map((m) => m.text).join('\n')).toContain('*Not listed on the website* (no VIN).');
   });
 
@@ -1262,14 +1260,81 @@ describe('conversation flow', () => {
     expect(created[0].trimId).toBe(362); // not RC_SAMPLE's 394
   });
 
-  it('a car without RC or VIN can still be cancelled with "3"', async () => {
-    const a = make({ askClient: false });
+  it('a car without RC or VIN: told it is posted after the client step, and can be cancelled there', async () => {
+    const a = make({ askClient: true });
     await a.onMessage(event('q1', 'image', '📎 Image received'));
     await say(a, 'q2', 'Ciaz 2014 black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
     await say(a, 'q3', 'no number');
-    await say(a, 'q4', '3');
+    expect(last().text).toContain('After this the car is posted on Facebook and Instagram');
+    await say(a, 'q4', 'cancel');
     expect(created).toEqual([]);
-    expect(last().text).toMatch(/cancel/i);
+    expect(last().text).toContain('*Cancelled*');
+  });
+
+  it('a car without VIN is posted right after the client step', async () => {
+    const a = make({ askClient: true });
+    await a.onMessage(event('r1', 'image', '📎 Image received'));
+    await say(a, 'r2', 'Ciaz 2014 black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    await say(a, 'r3', 'no number');
+    await say(a, 'r4', '2');
+    expect(last().text).toContain('*Not listed on the website*');
+    expect(sent.map((m) => m.text).join('\n')).not.toContain('Where do you want to post');
+  });
+
+  const ALTO_TRIMS = [
+    { id: 501, name: 'Maruti Suzuki Alto 800 VXI' },
+    { id: 502, name: 'Maruti Suzuki Alto 800 LXI' },
+    { id: 503, name: 'Maruti Suzuki 800 AC' },
+    { id: 504, name: 'Maruti Suzuki Swift VXI' },
+    { id: 505, name: 'Maruti Suzuki Swift Dzire VXI' },
+    { id: 506, name: 'Maruti Suzuki Dzire VXI' },
+  ];
+  const ALTO_FORM = `<input name="__RequestVerificationToken" type="hidden" value="t" /><select name="intTrimID">${ALTO_TRIMS.map((t) => `<option value="${t.id}">${t.name}</option>`).join('')}</select>`;
+  const photo = (model: string, index = 0) => ({ source: 'photo' as const, index, details: { make: 'Maruti Suzuki', model } });
+  const typed = (model: string) => ({ source: 'text' as const, details: { model } });
+
+  it('photos of one Alto whose "VXI" badge was read as a model are one car', async () => {
+    const seen = {
+      details: { make: 'Maruti Suzuki', model: 'VXI' }, carPhotoIndexes: [0, 1], detailCardIndexes: [],
+      parts: [photo('Alto 800', 0), photo('VXI', 1), { source: 'text', details: {} }],
+    };
+    const a = make({ askClient: false }, { loadForm: async () => ALTO_FORM, read: (async () => seen) as unknown as Deps['read'] });
+    await a.onMessage(event('v1', 'image', '📎 Image received'));
+    await a.onMessage(event('v2', 'image', '📎 Image received'));
+    await say(a, 'v3', 'done');
+    expect(last().text).not.toContain('Two different cars');
+    expect(last().text).toContain('2 photos');
+  });
+
+  it('tells a variant badge or a part of the name from a second car', () => {
+    const cars = (...parts: Parameters<typeof carsInBatch>[0]) => carsInBatch(badgeAsVariant(parts, ALTO_TRIMS), ALTO_TRIMS).length;
+    expect(cars(photo('Alto'), photo('VXI'))).toBe(0);
+    expect(cars(photo('Alto'), typed('800 VXI'))).toBe(0);
+    expect(cars(photo('Alto'), photo('Swift'))).toBe(2);
+    expect(cars(photo('Swift'), typed('Dzire'))).toBe(2);
+    expect(badgeAsVariant([photo('VXI')], ALTO_TRIMS)[0].details).toEqual({ make: 'Maruti Suzuki', variant: 'VXI' });
+  });
+
+  it('reads the dealer\'s "Car name - / CAR MODEL -" message', () => {
+    const text = 'Car name - Maruti Suzuki Alto\n\nCAR MODEL - 800 VXI\n\nYEAR - 2018\n\nOWNER - 2ND OWNER\n\nInsur :- Lapsed\n\nKM - 51,380 (Original)\n\nFuel - Petrol\n\nNumber - mh34bf4623\n\nPrice - ₹2,50,000';
+    expect(parseKeyValueText(text)).toEqual({
+      model: 'Maruti Suzuki Alto 800 VXI', year: 2018, owners: '2ND OWNER', insurance: 'Lapsed',
+      kilometers: 51380, fuel: 'Petrol', registration: 'mh34bf4623', price: 250000,
+    });
+  });
+
+  it('does not repeat words written on both the car name and the model line', () => {
+    expect(parseKeyValueText('Car name - Maruti Suzuki Alto\nCar model - Alto 800').model).toBe('Maruti Suzuki Alto 800');
+  });
+
+  it('"cancel" sent while the car is being read: nothing more is said about that car', async () => {
+    let a!: CarAutomation;
+    const read = async () => { await a.onMessage(event('k9', 'text', 'Cancel')); a.stop(); return vision; };
+    a = make({ askClient: false }, { read: read as unknown as Deps['read'] });
+    await a.onMessage(event('k1', 'image', '📎 Image received'));
+    await say(a, 'k2', 'Ciaz 2014 black\nprice: 4.5 lakh');
+    expect(last().text).toContain('*Cancelled*');
+    expect(await store.get(keys.pending(BOT, DEALER))).toBeNull();
   });
 
   it('a car not on the website never says the website listing is done when social posting fails', async () => {
@@ -1278,7 +1343,6 @@ describe('conversation flow', () => {
     await a.onMessage(event('s1', 'image', '📎 Image received'));
     await say(a, 's2', 'Ciaz 2014 black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
     await say(a, 's3', 'no number');
-    await say(a, 's4', '1');
     expect(last().text).toMatch(/not sent this time/);
     expect(last().text).not.toMatch(/website listing is done/);
   });
@@ -1289,7 +1353,6 @@ describe('conversation flow', () => {
     await a.onMessage(event('o1', 'image', '📎 Image received'));
     await say(a, 'o2', 'Ciaz 2014 black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
     await say(a, 'o3', 'no number');
-    for (let i = 0; i < 2 && !rows.length; i++) await say(a, `o4${i}`, '1');
     expect(created).toEqual([]);
     expect(rows).toEqual([{ stockNo: expect.stringMatching(/^NONUM/), link: null, photos: 1 }]);
   });

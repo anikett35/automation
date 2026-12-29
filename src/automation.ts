@@ -27,7 +27,7 @@ import { carTitle, mergeDetails, missingFields, parseKeyValueText, type CarDetai
 import { matchTrim, parseTrimOptions, tokens } from './dealersip/trims';
 import { readCarMessages, type VisionImage, type VisionResult } from './dealersip/vision';
 import * as replies from './replies';
-import { carsInBatch, differentCars, identify, modelChoiceOptions, parseDealerText, priceLooksWrong } from './conflicts';
+import { badgeAsVariant, carsInBatch, differentCars, identify, modelChoiceOptions, parseDealerText, priceLooksWrong } from './conflicts';
 import { carCaption, facebookEnabled, type FacebookPhoto } from './facebook';
 import { makeEnabled, sendToMake, type MakePayload } from './make';
 import type { Channels } from './conversation';
@@ -279,7 +279,9 @@ export class CarAutomation {
       return 'ignored';
     }
     if (isCancelWord(text)) {
-      await this.store.del(keys.batch(sender.botPhoneId, sender.from), keys.pending(sender.botPhoneId, sender.from), keys.mode(sender.botPhoneId, sender.from));
+      // Also the "Received" / "done" markers, so the next car is answered like any new one.
+      await this.store.del(keys.batch(sender.botPhoneId, sender.from), keys.pending(sender.botPhoneId, sender.from), keys.mode(sender.botPhoneId, sender.from),
+        keys.acked(sender.botPhoneId, sender.from), keys.late(sender.botPhoneId, sender.from));
       await this.store.srem(keys.active, senderId(sender));
       await this.deps.reply(sender, replies.cancelled()).catch((e) => log.warn('reply_failed', { error: e }));
       log.info('batch_cancelled', { leadId: sender.leadId });
@@ -748,6 +750,26 @@ export class CarAutomation {
         vision = await this.deps.read({ texts, images, model: this.cfg.visionModel || undefined });
       }
 
+      const session = this.deps.openDealersip(await this.getSession());
+      const formHtml = await this.deps.loadForm(session);
+      await this.persistCookie(session);
+      const trimOptions = parseTrimOptions(formHtml);
+
+      // "cancel" sent while this run was reading: the car is gone, so nothing more is said about it.
+      const dropped = async () => (ids.length > 0
+        ? (await this.store.lrange(batchKey))[0] !== ids[0]
+        : !(await this.store.get(keys.pending(botPhoneId, from))));
+      if (await dropped()) {
+        log.info('cancelled_while_reading', { leadId });
+        return;
+      }
+      // A variant badge read off a photo ("VXI") is not a model.
+      if (vision.parts) {
+        const read = vision.parts;
+        const cleaned = badgeAsVariant(read, trimOptions);
+        if (cleaned.some((p, i) => p !== read[i])) vision = { ...vision, parts: cleaned, details: mergeDetails(...cleaned.map((p) => p.details)) };
+      }
+
       // What this batch says, source by source. Typed "key: value" lines win inside the text part.
       const parts = (vision.parts ?? []).filter((p) => p.source !== 'text');
       const aiText = (vision.parts ?? []).find((p) => p.source === 'text')?.details;
@@ -756,7 +778,7 @@ export class CarAutomation {
       parts.push({ source: 'text', details: textPart });
 
       // Conflict 1: two different cars in one batch (e.g. a Kia card and a Harrier text).
-      const mixed = carsInBatch(parts);
+      const mixed = carsInBatch(parts, trimOptions);
       if (mixed.length > 0) {
         await this.store.lshift(batchKey, ids.length);
         for (const id of ids) await this.store.del(keys.message(id));
@@ -772,18 +794,13 @@ export class CarAutomation {
       let held = pending;
       // The waiting car is never dropped silently: the new car's messages are set aside, and the dealer
       // finishes the waiting car with "done" (post it) or "cancel" (drop it), then sends the next car.
-      if (held && differentCars(identify(held.details), sent)) {
+      if (held && differentCars(identify(held.details), sent, trimOptions)) {
         await this.store.lshift(batchKey, ids.length);
         for (const id of ids) await this.store.del(keys.message(id));
         await this.deps.reply(sender, replies.carWaiting(carTitle(held.details), sent?.label ?? 'the new car'));
         log.info('new_car_held_back', { leadId });
         return;
       }
-
-      const session = this.deps.openDealersip(await this.getSession());
-      const formHtml = await this.deps.loadForm(session);
-      await this.persistCookie(session);
-      const trimOptions = parseTrimOptions(formHtml);
 
       // RC number ("rc: MH12AB1234" or a plate written in the text): Dealersip's RC lookup fills
       // VIN, make/model/trim, year, fuel, owners and insurance, so the dealer types much less.
@@ -792,10 +809,14 @@ export class CarAutomation {
       const rcNumber = normalizeRc(keyValue.registration) ?? findRcInText(texts) ?? normalizeRc(held?.details.registration) ?? plateRc;
       if (rcNumber && rcNumber === plateRc && !normalizeRc(held?.details.registration)) notes.push(replies.plateRead(plateRc));
       const rc = rcNumber ? await this.rcInfo(session, rcNumber, formHtml, asked) : null;
+      if (await dropped()) {
+        log.info('cancelled_while_reading', { leadId });
+        return;
+      }
       let fromRc = rc ? rcDetails(rc) : null;
       // Conflict 3: the RC belongs to a different car than the one described: use neither guess.
       const described = sent ?? identify(held?.details);
-      const rcMismatch = !!(rc?.found && differentCars(identify(fromRc), described));
+      const rcMismatch = !!(rc?.found && differentCars(identify(fromRc), described, trimOptions));
       const rcIsNew = !!rc && normalizeRc(held?.details.registration) !== rc.rc;
       if (rcMismatch) {
         notes.push(replies.rcMismatch(rc!.rc, identify(fromRc)?.label ?? 'different car', described?.label ?? 'different car'));
@@ -941,7 +962,7 @@ export class CarAutomation {
       // Client number step: "1" add (then the number is typed), "2" skip. Not optional: the car waits here.
       if (this.cfg.askClient && (!clientDone || answer.clientTyping)) {
         const typingNumber = !!answer.clientTyping || (lastField === 'clientNumber' && !answer.client);
-        const cq = typingNumber ? clientNumberQuestion() : clientQuestion();
+        const cq = typingNumber ? clientNumberQuestion(socialOnly) : clientQuestion(socialOnly);
         await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(keep(cq.ask)), { ttlMs: PENDING_TTL_MS });
         await this.store.lshift(batchKey, ids.length);
         for (const id of ids) if (!photoIds.includes(id)) await this.store.del(keys.message(id));
@@ -951,10 +972,11 @@ export class CarAutomation {
       }
 
       // Everything is there. Show it and ask before posting, unless the dealer already said "post"
-      // (or "done" on the summary), or confirmation is switched off.
-      const confirmed = answer.action === 'post' || (asked && lastField === 'confirm') || !this.cfg.confirmBeforePost;
+      // (or "done" on the summary), or confirmation is switched off. A car without a VIN goes to
+      // Facebook and Instagram at once: there is no website choice to make.
+      const confirmed = socialOnly || answer.action === 'post' || (asked && lastField === 'confirm') || !this.cfg.confirmBeforePost;
       if (!confirmed) {
-        const q = confirmQuestion(socialOnly, !!details.registration);
+        const q = confirmQuestion();
         await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(keep(q.ask)), { ttlMs: PENDING_TTL_MS });
         await this.store.lshift(batchKey, ids.length);
         await this.deps.ask(sender, replies.readyToPost({
