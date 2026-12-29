@@ -8,7 +8,8 @@
 // messages keep working. Only what the dealer, the RC or the photos say is used: nothing is guessed.
 
 import type { CarDetails, RequiredField } from './dealersip/parse';
-import { parseIndianNumber } from './dealersip/parse';
+import { fixTyping, parseIndianNumber } from './dealersip/parse';
+import { closestWord } from './conflicts';
 import { normalizeRc } from './dealersip/rc';
 import type { TrimOption } from './dealersip/trims';
 import { rupees } from './replies';
@@ -105,9 +106,9 @@ function choiceFor(ask: Ask, text: string): Choice | null {
   return ask.choices.find((c) => c.title.toLowerCase() === t) ?? null;
 }
 
-const YES = /^(yes|y|ok|okay|post|post now|post it|list it|done|haan|ha|han|ho|hoy|confirm|go|go ahead|theek hai|thik hai|sahi hai)\s*[.!]*$/i;
+const YES = /^(yes+|yse|y|ok|okay|post|post now|post it|list it|done|haan|ha|han|ho|hoy|confirm|go|go ahead|theek hai|thik hai|sahi hai)(\s+(sir|bhai|ji))?\s*[.!]*$/i;
 const NO = /^(no|nahi|nako|cancel|stop|drop)\s*[.!]*$/i;
-const CHANGE = /^(change|edit|correct|badlo|change something)\s*[.!]*$/i;
+const CHANGE = /^(change|chnage|cahnge|chang|edit|correct|badlo|change something)\s*[.!]*$/i;
 
 const AMOUNT = /^\s*(?:rs\.?|₹|inr)?\s*[\d][\d.,]*\s*(?:k|thousand|l|lac|lacs|lakh|lakhs|cr|crore|crores)?\s*(?:\/-|only)?\s*$/i;
 const KM = /^\s*[\d][\d.,]*\s*(?:k|thousand)?\s*(?:km|kms|kilometers|kilometres)?\s*(?:run|running|driven)?\s*$/i;
@@ -115,11 +116,11 @@ const KM = /^\s*[\d][\d.,]*\s*(?:k|thousand)?\s*(?:km|kms|kilometers|kilometres)
 /** Reads one message as an answer to the open question. */
 export function interpretAnswer(ask: Ask | null | undefined, text: string): Answer {
   if (!ask || !text || !text.trim()) return NOT_AN_ANSWER;
-  const raw = text.trim();
+  const raw = fixTyping(text.trim());
   // Client step: "Ramesh 9172003735" (name and number together, or only the number); "2" = no client.
   // Read before the "key: value" rule, so "Ramesh: 9172003735" and "mobile: 9172003735" work too.
   if (ask.field === 'clientNumber' && !tappedChoice(raw)) {
-    if (/^(2|skip)[.)]?$/i.test(raw)) return { consumed: true, client: 'skip' };
+    if (/^(2|skip|skp|sikp|skipp)[.)]?$/i.test(raw)) return { consumed: true, client: 'skip' };
     const client = parseClient(raw);
     return client ? { consumed: true, client } : NOT_AN_ANSWER;
   }
@@ -180,7 +181,9 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
     }
     case 'exteriorColor':
     case 'interiorColor': {
-      const value = choice ? choice.title : /^[a-z][a-z ]{1,24}$/i.test(raw) && raw.split(/\s+/).length <= 3 && !NOT_A_COLOUR.test(raw) ? titleCase(raw) : null;
+      // "blak", "wite", "gray" are the colours of the list, typed wrongly.
+      const value = choice ? choice.title : /^[a-z][a-z ]{1,24}$/i.test(raw) && raw.split(/\s+/).length <= 3 && !NOT_A_COLOUR.test(raw)
+        ? titleCase(closestWord(raw.toLowerCase(), COLORS.map((c) => c.toLowerCase())) ?? raw) : null;
       return value ? { consumed: true, details: { [ask.field]: value } as CarDetails } : NOT_AN_ANSWER;
     }
     case 'vin': {

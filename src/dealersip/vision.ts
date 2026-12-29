@@ -4,15 +4,17 @@
 // Uses an OpenAI-compatible chat API (same providers as Wapkit):
 //   VISION_PROVIDER = openai | nvidia | openrouter | groq | gemini
 //   (default: openai when OPENAI_API_KEY is set, else AI_PROVIDER)
-//   key: OPENAI_API_KEY for openai, else AI_API_KEY (or GEMINI_API_KEY for gemini)
+//   key: OPENAI_API_KEY for openai, else AI_API_KEY (or GEMINI_API_KEY for gemini, GROQ_API_KEY for groq)
 //   VISION_MODEL overrides the per-provider default below.
-//   Backup: with GEMINI_API_KEY set as well, a call the main provider fails goes to Gemini
-//   (BACKUP_VISION_MODEL overrides its model). When Gemini is the main one, NVIDIA is the backup.
+//   A key setting may hold several keys ("key1,key2"): when one is refused or out of quota, the next is used.
+//   Backup: a call the main provider fails goes to Gemini (GEMINI_API_KEY), then to Groq
+//   (GROQ_API_KEY). BACKUP_VISION_MODEL overrides the first backup's model. When Gemini is the main
+//   one, NVIDIA takes its place.
 // Each image is read in its own call: several vision models accept only one image per request.
 
 import OpenAI from 'openai';
 import { log } from '../log';
-import { mergeDetails, sanitizeDetails, type CarDetails } from './parse';
+import { fixTyping, mergeDetails, sanitizeDetails, type CarDetails } from './parse';
 import { normalizeRc } from './rc';
 
 export interface VisionImage {
@@ -48,7 +50,7 @@ const DEFAULT_MODELS: Record<string, string> = {
   openai: 'gpt-4o',
   nvidia: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
   openrouter: 'openai/gpt-4o',
-  groq: 'meta-llama/llama-4-scout-17b-16e-instruct',
+  groq: 'qwen/qwen3.8-27b',
   gemini: 'gemini-3.5-flash-lite',
 };
 
@@ -63,24 +65,71 @@ export function visionProvider(env: Record<string, string | undefined> = process
   if (!(provider in BASE_URLS)) throw new Error(`VISION_PROVIDER "${provider}" is not supported. Use openai, nvidia, openrouter, groq or gemini.`);
   const apiKey = provider === 'openai' ? env.OPENAI_API_KEY || env.AI_API_KEY
     : provider === 'gemini' ? env.GEMINI_API_KEY || env.AI_API_KEY
+    : provider === 'groq' ? env.GROQ_API_KEY || env.AI_API_KEY
     : env.AI_API_KEY;
   if (!apiKey) throw new Error(`No API key for the ${provider} vision provider (car-listing automation reads details cards with it).`);
   // VISION_MODEL wins. AI_MODEL is usually a text-only model, so it is not reused here.
   const model = (env.VISION_MODEL || env.DEALERSIP_VISION_MODEL) || DEFAULT_MODELS[provider];
-  return { provider, model, client: new OpenAI({ apiKey, baseURL: BASE_URLS[provider], maxRetries: 1, timeout: 60_000 }) };
+  return { provider, model, client: client(provider, apiKey) };
 }
 
-function client(provider: string, apiKey: string): OpenAI {
-  return new OpenAI({ apiKey, baseURL: BASE_URLS[provider], maxRetries: 1, timeout: 60_000 });
+/** "key1,key2": a call that one key cannot make (refused, out of quota) is made with the next one. */
+export function rotateKeys(clients: Array<Pick<OpenAI, 'chat'>>): Pick<OpenAI, 'chat'> {
+  const create = async (body: never, options: never) => {
+    let refused: unknown;
+    for (const one of clients) {
+      try {
+        return await one.chat.completions.create(body, options);
+      } catch (error) {
+        // Google answers 400 to a wrong key, others 401 or 403; 429 is a used-up quota.
+        if (![400, 401, 403, 429].includes((error as { status?: number }).status ?? 0)) throw error;
+        refused = error;
+      }
+    }
+    throw refused;
+  };
+  return { chat: { completions: { create } } } as unknown as Pick<OpenAI, 'chat'>;
 }
 
-/** The second AI service, used when the main one fails a call. Null when no second key is set. */
+function client(provider: string, apiKeys: string): Pick<OpenAI, 'chat'> {
+  const keys = apiKeys.split(',').map((k) => k.trim()).filter(Boolean);
+  const clients = (keys.length ? keys : [apiKeys])
+    .map((apiKey) => new OpenAI({ apiKey, baseURL: BASE_URLS[provider], maxRetries: 1, timeout: 60_000 }));
+  return clients.length === 1 ? clients[0] : rotateKeys(clients);
+}
+
+/** Several backup services as one: each is asked with its own model until one answers. */
+export function chain(services: VisionProvider[]): VisionProvider {
+  if (services.length === 1) return services[0];
+  const create = async (body: Record<string, unknown>, options: never) => {
+    let failure: unknown;
+    for (const s of services) {
+      // The "do not think" switch is NVIDIA's own; the others refuse a request that carries it.
+      const { chat_template_kwargs: kwargs, ...rest } = body;
+      const request = { ...rest, model: s.model, ...(s.provider === 'nvidia' ? { chat_template_kwargs: kwargs ?? { enable_thinking: false } } : {}) };
+      try {
+        return await s.client.chat.completions.create(request as never, options);
+      } catch (error) {
+        failure = error;
+        log.warn('ai_backup_failed', { provider: s.provider, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    throw failure;
+  };
+  return { ...services[0], client: { chat: { completions: { create } } } as unknown as Pick<OpenAI, 'chat'> };
+}
+
+/** The services used when the main one fails a call. Null when no second key is set. */
 export function backupProvider(primary: Pick<VisionProvider, 'provider'>, env: Record<string, string | undefined> = process.env): VisionProvider | null {
-  const build = (provider: string, apiKey: string | undefined): VisionProvider | null => (apiKey
-    ? { provider, model: env.BACKUP_VISION_MODEL || DEFAULT_MODELS[provider], client: client(provider, apiKey) }
+  const build = (provider: string, apiKey: string | undefined, model?: string): VisionProvider | null => (apiKey
+    ? { provider, model: model || DEFAULT_MODELS[provider], client: client(provider, apiKey) }
     : null);
-  if (primary.provider !== 'gemini') return build('gemini', env.GEMINI_API_KEY);
-  return env.AI_PROVIDER?.toLowerCase() === 'nvidia' ? build('nvidia', env.AI_API_KEY) : null;
+  const first = primary.provider !== 'gemini'
+    ? build('gemini', env.GEMINI_API_KEY, env.BACKUP_VISION_MODEL)
+    : env.AI_PROVIDER?.toLowerCase() === 'nvidia' ? build('nvidia', env.AI_API_KEY, env.BACKUP_VISION_MODEL) : null;
+  const last = primary.provider !== 'groq' ? build('groq', env.GROQ_API_KEY) : null;
+  const services = [first, last].filter((s): s is VisionProvider => !!s);
+  return services.length ? chain(services) : null;
 }
 
 const DETAILS_SCHEMA = `"details": {
@@ -121,7 +170,8 @@ Return ONLY a JSON object, no prose:
 Use null for anything not written. Never invent price, VIN or kilometers.`;
 
 function parseJsonObject(raw: string): Record<string, unknown> {
-  const cleaned = raw.replace(/```(?:json)?/gi, '').trim();
+  // Some models write their thinking first; only what follows is the answer.
+  const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```(?:json)?/gi, '').trim();
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
   if (start < 0 || end <= start) return {};
@@ -213,7 +263,7 @@ export async function readCarMessages(
       return { index: image.index, reading: { kind: 'car_photo', details: {} } };
     }
   };
-  const text = input.texts.map((t) => t.trim()).filter(Boolean).join('\n---\n');
+  const text = input.texts.map((t) => fixTyping(t.trim())).filter(Boolean).join('\n---\n');
   // Runs while the photos are read. A failure must not crash the process: the typed "key: value"
   // details still work without it.
   const textReading: Promise<CarDetails> = text

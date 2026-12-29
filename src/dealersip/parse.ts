@@ -21,6 +21,23 @@ export interface CarDetails {
 }
 
 /**
+ * Common typing mistakes, put right before anything reads a number: "4.4 lak" -> "4.4 lakh",
+ * "4,4 lakh" -> "4.4 lakh", "54 hazar" -> "54 thousand", "54000 kn" -> "54000 km",
+ * "4 lakh 40 thousand" -> "4.40 lakh". Only words that follow a number are changed.
+ */
+export function fixTyping(text: string): string {
+  const combined = (_: string, lakh: string, rest: string) => `${lakh}.${rest.padStart(2, '0')} lakh`;
+  return String(text ?? '')
+    .replace(/(\d)\s*(?:lak|lack|lkh|laks|lakhh|lax)\b/gi, '$1 lakh')
+    .replace(/(\d)\s*(?:hazar|hazaar|hajar|hzr|thousnd|thosand|thousend)\b/gi, '$1 thousand')
+    .replace(/(\d\s*k?)\s*(?:kn|kmm|klm|kilomiter|kilometar|kilomitar)s?\b/gi, '$1 km')
+    .replace(/\b(\d{1,3}),(\d{1,2})(?=\s*(?:lakhs?|lacs?|crores?|cr)\b)/gi, '$1.$2')
+    // "k" is left out here: "4 lakh 54k" is a price and the kilometres.
+    .replace(/(?<![\d.,])(\d{1,3})\s*(?:lakhs?|lacs?)\s*(?:and\s+)?(\d{1,2})\s*thousand\b(?!\s*(?:kms?|kilomet|run|driven))/gi, combined)
+    .replace(/(?<![\d.,])(\d{1,3})\s*(?:lakhs?|lacs?)\s+(\d{2})(?=\s*(?:\/-|only)?\s*(?:$|[,;\n]))/gi, combined);
+}
+
+/**
  * Indian dealer shorthand to a whole number.
  *   "58000" "58,000" -> 58000     "58K" "58k km" -> 58000
  *   "5 lakh" "5.5L" "5.5 lac"     -> 500000 / 550000
@@ -32,7 +49,7 @@ export interface CarDetails {
 export function parseIndianNumber(value: unknown): number | undefined {
   if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
   if (typeof value !== 'string') return undefined;
-  let text = value.toLowerCase().replace(/₹|rs\.?|inr/g, '').trim();
+  let text = fixTyping(value).toLowerCase().replace(/₹|rs\.?|inr/g, '').trim();
   // Dots used as thousands separators: "20.75.000" (Indian grouping) and "22.000" -> digits only.
   // A single dot before a unit stays a decimal point: "5.5 lakh", "4.25 l".
   text = text.replace(/\b\d{1,3}(?:\.\d{2,3}){2,}\b/g, (m) => m.replace(/\./g, ''));
@@ -52,14 +69,15 @@ export function parseIndianNumber(value: unknown): number | undefined {
 
 const KEY_ALIASES: Record<string, keyof CarDetails> = {
   make: 'make', brand: 'make', car_make: 'make',
-  model: 'model', car_model: 'model',
+  model: 'model', car_model: 'model', modal: 'model',
   variant: 'variant', trim: 'variant', version: 'variant',
   fuel: 'fuel',
   transmission: 'transmission', gear: 'transmission',
   year: 'year', model_year: 'year', mfg: 'year',
   km: 'kilometers', kms: 'kilometers', kilometers: 'kilometers', kilometres: 'kilometers', odometer: 'kilometers', driven: 'kilometers',
-  price: 'price', rate: 'price', cost: 'price', amount: 'price',
-  color: 'exteriorColor', colour: 'exteriorColor', exterior: 'exteriorColor',
+  price: 'price', rate: 'price', cost: 'price', amount: 'price', prise: 'price', prize: 'price', prce: 'price', pirce: 'price',
+  kn: 'kilometers', klm: 'kilometers',
+  color: 'exteriorColor', colour: 'exteriorColor', exterior: 'exteriorColor', colur: 'exteriorColor', colr: 'exteriorColor', coulor: 'exteriorColor',
   interior: 'interiorColor', interior_color: 'interiorColor', interior_colour: 'interiorColor',
   vin: 'vin', chassis: 'vin', chassis_no: 'vin',
   reg: 'registration', registration: 'registration', rc: 'registration', number: 'registration',

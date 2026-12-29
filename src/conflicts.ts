@@ -1,7 +1,7 @@
 // Real-world conflicts between cars: two cars in one batch, a new car while another is held,
 // an RC number that belongs to a different car, and prices that cannot be right.
 
-import { parseIndianNumber, type CarDetails } from './dealersip/parse';
+import { fixTyping, parseIndianNumber, type CarDetails } from './dealersip/parse';
 import { tokens, type TrimOption } from './dealersip/trims';
 
 const MAKE_ALIASES: Record<string, string> = {
@@ -54,6 +54,88 @@ function partsOfOneName(a: string, b: string, trims: TrimOption[]): boolean {
     const words = tokens(o.name);
     return words.includes(a) && words.includes(b);
   });
+}
+
+/** Edits between two words: a wrong, missing or extra letter, or two swapped letters, count as one each. */
+function editDistance(a: string, b: string): number {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array<number>(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  }
+  return d[a.length][b.length];
+}
+
+/** The one word of `known` that `word` is a typing mistake of; null when none or several fit. */
+export function closestWord(word: string, known: Iterable<string>): string | null {
+  if (word.length < 4) return null;
+  let best = word.length >= 7 ? 2 : 1;
+  let found = new Set<string>();
+  for (const k of known) {
+    if (k[0] !== word[0]) continue;
+    const d = editDistance(word, k);
+    if (d < best) found = new Set();
+    if (d <= best) { best = d; found.add(k); }
+  }
+  return found.size === 1 ? [...found][0] : null;
+}
+
+const joined = (words: string[]) => words.join('').toLowerCase().replace(/\+/g, 'plus').replace(/[^a-z0-9]/g, '');
+
+/** "wagnor" -> "Wagon R", "alto800" -> "Alto 800". All words come from the Dealersip list itself. */
+function respell(text: string, trims: TrimOption[]): string {
+  const known = new Set<string>();
+  const phrases = new Map<string, string>(); // written together -> as Dealersip writes it
+  const names = new Set<string>();           // what a typing mistake may be turned into
+  for (const { name } of trims) {
+    const words = name.split(/\s+/);
+    words.forEach((w) => known.add(joined([w])));
+    for (let len = 3; len >= 1; len--) {
+      for (let i = 0; i + len <= words.length; i++) phrases.set(joined(words.slice(i, i + len)), words.slice(i, i + len).join(' '));
+    }
+    const at = words.findIndex((w) => !MAKE_ALIASES[w.toLowerCase()]);
+    words.slice(0, at < 0 ? words.length : at + 1).forEach((w) => names.add(joined([w])));
+    const next = at >= 0 ? words[at + 1] : undefined;
+    if (next && (next.length <= 2 || /^\d+$/.test(next))) names.add(joined(words.slice(at, at + 2))); // "Wagon R", "Alto 800"
+    else if (next && /^[a-z]{4,}$/i.test(next)) names.add(joined([next])); // "Swift Dzire"
+  }
+  const said = text.split(/\s+/).filter(Boolean);
+  const out: string[] = [];
+  let changed = false;
+  for (let i = 0; i < said.length;) {
+    let used = 1;
+    let as: string | undefined;
+    for (let len = Math.min(3, said.length - i); len >= 1 && !as; len--) {
+      const part = said.slice(i, i + len);
+      const hit = phrases.get(joined(part));
+      // Only the spacing is put right ("alto800"); words already apart stay as the dealer wrote them.
+      if (hit) { used = len; as = hit.split(' ').length === part.length ? part.join(' ') : hit; }
+    }
+    const word = said[i].toLowerCase();
+    if (!as && /^[a-z]+$/.test(word) && !known.has(word) && !DESCRIPTIVE.test(word) && !IGNORE.has(word)) {
+      const near = closestWord(word, names);
+      if (near) as = phrases.get(near) ?? near;
+    }
+    const before = said.slice(i, i + used).join(' ');
+    if (as && as !== before) changed = true;
+    out.push(as ?? before);
+    i += used;
+  }
+  return changed ? out.join(' ') : text;
+}
+
+/** Make and model typed wrongly are written the Dealersip way, so the car is found and posted. */
+export function spellLikeDealersip(d: CarDetails, trims: TrimOption[]): CarDetails {
+  if (trims.length === 0 || (!d.make && !d.model)) return d;
+  const make = d.make ? respell(d.make, trims) : undefined;
+  // With the make known, only that make's models are considered ("Tata" never becomes a Hyundai).
+  const brand = [...tokens(make ?? ''), ...tokens(d.model ?? '')].map((t) => MAKE_ALIASES[t]).find(Boolean);
+  const own = brand ? trims.filter((o) => tokens(o.name).some((t) => MAKE_ALIASES[t] === brand)) : [];
+  const model = d.model ? respell(d.model, own.length ? own : trims) : undefined;
+  return { ...d, ...(make ? { make } : {}), ...(model ? { model } : {}) };
 }
 
 /** A badge read off a photo ("VXI") is not a model name: it is the variant. */
@@ -123,18 +205,19 @@ export function modelChoiceOptions(options: TrimOption[], d: CarDetails, limit =
   return scored.slice(0, limit).map((s) => s.o);
 }
 
-const PRICE_LINE = /\b(price|rate|offer|demand|asking|final|cost)\b/i;
+const PRICE_LINE = /\b(price|prise|prce|rate|offer|demand|asking|final|cost)\b/i;
 const NOT_THE_PRICE = /showroom|on[\s-]?road|emi|down\s*payment|loan|new\s+car|insurance/i;
 
 /**
  * Reads the way dealers really write, without AI: "*Mahindra*", "Scorpio S11 MH 2W 140",
  * "Modal.16/02/2022", "84000 kms", "Owner.. 1st", "Price.14 lakh offer". Used when the AI reader gave
  * nothing. Returns {} unless at least two facts about a car are found, so a greeting is never a car.
+ * `correction`: a car is already held, so one new price or kilometres ("price 4.2 lakh") counts.
  */
-export function parseDealerText(text: string): CarDetails {
+export function parseDealerText(text: string, correction = false): CarDetails {
   const out: CarDetails = {};
   // Bold / italic marks, emoji and dotted separators are decoration.
-  const lines = String(text ?? '').split(/\r?\n/)
+  const lines = fixTyping(text).split(/\r?\n/)
     .map((l) => l.replace(/[*_~]/g, ' ').replace(/[^\p{L}\p{N}\s.,/+()&:-]/gu, ' ').replace(/\.{2,}/g, ' ').replace(/([a-z])\.(?=\d)/gi, '$1 ').replace(/\s+/g, ' ').trim())
     .filter(Boolean);
   lines.forEach((line, i) => {
@@ -167,5 +250,7 @@ export function parseDealerText(text: string): CarDetails {
   });
   for (const key of Object.keys(out) as Array<keyof CarDetails>) if (out[key] === undefined) delete out[key];
   const facts = [out.make, out.year, out.kilometers, out.price].filter(Boolean).length;
-  return facts >= 2 ? out : {};
+  if (facts >= 2) return out;
+  if (!correction) return {};
+  return { ...(out.price ? { price: out.price } : {}), ...(out.kilometers ? { kilometers: out.kilometers } : {}) };
 }

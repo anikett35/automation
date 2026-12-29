@@ -27,7 +27,7 @@ import { carTitle, mergeDetails, missingFields, parseKeyValueText, type CarDetai
 import { matchTrim, parseTrimOptions, tokens } from './dealersip/trims';
 import { readCarMessages, type VisionImage, type VisionResult } from './dealersip/vision';
 import * as replies from './replies';
-import { badgeAsVariant, carsInBatch, differentCars, identify, modelChoiceOptions, parseDealerText, priceLooksWrong } from './conflicts';
+import { badgeAsVariant, carsInBatch, differentCars, identify, modelChoiceOptions, parseDealerText, priceLooksWrong, spellLikeDealersip } from './conflicts';
 import { carCaption, facebookEnabled, type FacebookPhoto } from './facebook';
 import { makeEnabled, sendToMake, type MakePayload } from './make';
 import type { Channels } from './conversation';
@@ -177,11 +177,11 @@ export function stockRowFor(details: CarDetails, carName: string, stockNo: strin
 }
 
 export function isDoneWord(text: string): boolean {
-  return /^\s*(done|post|list|upload|ok done)\s*[.!]*\s*$/i.test(text);
+  return /^\s*(done|don|dne|doen|dnoe|donee|dome|post|list|upload|ok done)(\s+(sir|bhai|ji))?\s*(?:[.!]|👍|✅)*\s*$/iu.test(text);
 }
 
 export function isGreetingWord(text: string): boolean {
-  return /^\s*(hi+|hello|hey|hii+|helo|start|menu|namaste|namaskar)\s*[.!]*\s*$/i.test(text);
+  return /^\s*(hi+|hello|hey|helo|hlo|hy|start|menu|namaste|namaskar)(\s+(sir|bhai|ji))?\s*[.!]*\s*$/i.test(text);
 }
 
 /** How long the Sell / Buy choice is remembered. */
@@ -190,12 +190,12 @@ const MODE_TTL_MS = 2 * 60 * 60_000;
 const AI_STATE_TTL_MS = 10 * 60_000;
 
 export function isCancelWord(text: string): boolean {
-  return /^\s*(cancel|stop listing|discard)\s*[.!]*\s*$/i.test(text);
+  return /^\s*(cancel|cancle|cancal|cansel|cancell|cancl|canel|cacel|cencel|stop listing|discard)(\s+(it|this|this car|car|karo|kar do|kardo))?(\s+(sir|bhai|ji))?\s*[.!]*\s*$/i.test(text);
 }
 
 /** Dealer says the car has no RC and no VIN: post to Facebook / Instagram only. */
 export function isNoNumberWord(text: string): boolean {
-  return /^\s*(no (rc|number|vin|no)|without (number|rc|vin)|social only|no number yet)\s*[.!]*\s*$/i.test(text);
+  return /^\s*(no ?(rc|vin|vim|number|no)( number| no)?|without (number|rc|vin)( number)?|(i )?(do not|don'?t|dont|not) (have|haved) (the |a )?(vin|rc|number)( number| no)?|(vin|rc)( number| no)? (nahi|nahin|nhi|not available)( hai| he)?|social only|no number yet)(\s+(sir|bhai|ji))?\s*[.!]*\s*$/i.test(text);
 }
 
 /** Whether the Facebook / Instagram note says the post went out. */
@@ -294,12 +294,12 @@ export class CarAutomation {
     if (isGreetingWord(text)) await this.switchAi(sender, false, true); // before the menu goes out
     if (!carOpen && !isDoneWord(text)) {
       if (mode === 'menu') {
-        if (/^\s*(1|sell(\s+(a|my)\s+car)?)\s*[.!]*\s*$/i.test(text)) {
+        if (/^\s*(1|(sell|sel|sale|sall|seel)(\s+(a|my))?(\s+car)?)(\s+(sir|bhai|ji))?\s*[.!]*\s*$/i.test(text)) {
           await this.store.set(modeKey, 'sell', { ttlMs: MODE_TTL_MS });
           await this.deps.reply(sender, replies.sellStart()).catch((e) => log.warn('reply_failed', { error: e }));
           return 'menu';
         }
-        if (/^\s*(2|buy(\s+(a|my)\s+car)?)\s*[.!]*\s*$/i.test(text)) {
+        if (/^\s*(2|(buy|by|bay|buuy)(\s+(a|my))?(\s+car)?)(\s+(sir|bhai|ji))?\s*[.!]*\s*$/i.test(text)) {
           await this.store.set(modeKey, 'buy', { ttlMs: MODE_TTL_MS });
           await this.switchAi(sender, true);
           await this.deps.reply(sender, replies.buyAsk()).catch((e) => log.warn('reply_failed', { error: e }));
@@ -767,18 +767,22 @@ export class CarAutomation {
         log.info('cancelled_while_reading', { leadId });
         return;
       }
+      // A make or model typed (or read) wrongly is written the Dealersip way before anything compares it.
+      const spell = (d: CarDetails) => spellLikeDealersip(d, trimOptions);
+      answer.details = spell(answer.details);
+      vision = { ...vision, details: spell(vision.details) };
       // A variant badge read off a photo ("VXI") is not a model.
       if (vision.parts) {
-        const read = vision.parts;
+        const read = vision.parts.map((p) => ({ ...p, details: spell(p.details) }));
         const cleaned = badgeAsVariant(read, trimOptions);
-        if (cleaned.some((p, i) => p !== read[i])) vision = { ...vision, parts: cleaned, details: mergeDetails(...cleaned.map((p) => p.details)) };
+        vision = { ...vision, parts: cleaned, details: mergeDetails(...cleaned.map((p) => p.details)) };
       }
 
       // What this batch says, source by source. Typed "key: value" lines win inside the text part.
       const parts = (vision.parts ?? []).filter((p) => p.source !== 'text');
       const aiText = (vision.parts ?? []).find((p) => p.source === 'text')?.details;
-      const plainText = hasCarInfo(aiText ?? {}) ? null : mergeDetails(...texts.map(parseDealerText));
-      const textPart = mergeDetails(plainText, aiText, keyValue);
+      const plainText = hasCarInfo(aiText ?? {}) ? null : mergeDetails(...texts.map((t) => parseDealerText(t, !!pending)));
+      const textPart = spell(mergeDetails(plainText, aiText, keyValue));
       parts.push({ source: 'text', details: textPart });
 
       // Conflict 1: two different cars in one batch (e.g. a Kia card and a Harrier text).

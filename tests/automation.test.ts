@@ -1,4 +1,4 @@
-import { badgeAsVariant, carsInBatch, parseDealerText } from '../src/conflicts';
+import { badgeAsVariant, carsInBatch, parseDealerText, spellLikeDealersip } from '../src/conflicts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,9 +12,9 @@ import { parseMessageReceived, verifySignature, WapkitClient, type MessageReceiv
 import { mergeDetails, missingFields, parseIndianNumber, parseKeyValueText } from '../src/dealersip/parse';
 import { matchTrim, parseTrimOptions, type TrimOption } from '../src/dealersip/trims';
 import { choosePlate, findRcInText, makeFromTrim, normalizeRc, parseRcResponse, rcDetails } from '../src/dealersip/rc';
-import { backupProvider, parseImageReading, readCarMessages, type VisionProvider } from '../src/dealersip/vision';
+import { backupProvider, chain, parseImageReading, readCarMessages, rotateKeys, type VisionProvider } from '../src/dealersip/vision';
 import { buildPurchaseFields, DealersipError, DealersipSessionExpiredError, extractToken, listingUrl, keepAlive, normalizeSessionCookie } from '../src/dealersip/client';
-import { CarAutomation, type Deps, type Sender } from '../src/automation';
+import { CarAutomation, isCancelWord, isDoneWord, isGreetingWord, isNoNumberWord, type Deps, type Sender } from '../src/automation';
 import { interpretAnswer, numberedOptions, parseClient, questionFor, tappedChoice } from '../src/conversation';
 import { createServer } from '../src/server';
 import { RemoteLogin } from '../src/remote-login';
@@ -1129,6 +1129,33 @@ describe('conversation flow', () => {
     expect(reads).toBe(2); // the car, and the one reply with price and km; taps need no AI
   });
 
+  it('a whole car typed with mistakes, then a price put right at the summary, posts the right values', async () => {
+    const a = make();
+    await a.onMessage(event('t1', 'image', '📎 Image received'));
+    await say(a, 't2', 'Ciaz 2014 black\nvin: MA3ERLF1S00515151');
+    await say(a, 't3', '4,5 lak 66000 kn');
+    expect(last().text).toContain('*Interior colour?*');
+    await say(a, 't4', 'biege');
+    expect(last().text).toContain('*Price:* Rs 4,50,000');
+    expect(last().text).toContain('*Kilometres:* 66,000 km');
+    expect(last().text).toContain('*Interior:* Beige');
+    await say(a, 't5', 'sorry price 4 lakh 20 thousand');
+    expect(last().text).toContain('*Price:* Rs 4,20,000');
+    expect(created).toHaveLength(0);
+    await say(a, 't6', 'yes sir');
+    expect(created[0]).toMatchObject({ details: { price: 420000, kilometers: 66000, interiorColor: 'Beige' } });
+  });
+
+  it('a photo with a badly typed caption: the summary shows the Dealersip car name', async () => {
+    const misread = { details: { make: 'maruti suzuki', model: 'caiz zxi', year: 2014, exteriorColor: 'Black' }, carPhotoIndexes: [0], detailCardIndexes: [] };
+    const a = make({}, { read: (async () => misread) as unknown as Deps['read'] });
+    await a.onMessage(event('c1', 'image', 'maruthi caiz zxi 2014 blak 4,5 lak 66000 kn'));
+    await say(a, 'c2', 'vin: MA3ERLF1S00525252\ninterior: beige');
+    expect(last().text).toContain('*Car:* Maruti Suzuki Ciaz ZXI BSIV');
+    expect(last().text).toContain('*Price:* Rs 4,50,000');
+    expect(last().text).toContain('*Kilometres:* 66,000 km');
+  });
+
   it('client number: "1" then the number is stored on the car and shown in the completion, never posted', async () => {
     const a = make({ askClient: true });
     await a.onMessage(event('k1', 'image', '📎 Image received'));
@@ -1499,5 +1526,81 @@ describe('server', () => {
       a.stop();
       server.close();
     }
+  });
+});
+
+describe('typing mistakes', () => {
+  it('reads a price or kilometres typed wrongly', () => {
+    for (const price of ['4.4 lak', '4.4 lack', '4,4 lakh', '4 lakh 40 thousand', '4 lakh 40 hazar', '4 lakh 40']) {
+      expect([price, parseIndianNumber(price)]).toEqual([price, 440_000]);
+    }
+    expect(parseIndianNumber('54 hazar')).toBe(54_000);
+    expect(parseDealerText('4.4 lak 54000 kn')).toEqual({ price: 440_000, kilometers: 54_000 });
+    expect(parseDealerText('4 lakh 54k km')).toEqual({ price: 400_000, kilometers: 54_000 });
+    expect(parseKeyValueText('prise: 440000\nkn: 54000')).toEqual({ price: 440_000, kilometers: 54_000 });
+    expect(interpretAnswer(questionFor('kilometers').ask, '54000 kn')).toEqual({ consumed: true, details: { kilometers: 54_000 } });
+  });
+
+  it('knows the command words with a wrong spelling, and nothing else', () => {
+    for (const word of ['dnoe', 'doen', 'Done sir', 'done 👍']) expect([word, isDoneWord(word)]).toEqual([word, true]);
+    for (const word of ['cancle', 'cancal it', 'cancel this car']) expect([word, isCancelWord(word)]).toEqual([word, true]);
+    for (const word of ['novin', 'no vim', 'i dont have vin', 'vin nahi hai', 'no vin sir']) expect([word, isNoNumberWord(word)]).toEqual([word, true]);
+    for (const word of ['hlo', 'hi sir']) expect([word, isGreetingWord(word)]).toEqual([word, true]);
+    for (const word of ['dont', 'one', 'cancelled insurance', 'vin 123', 'white']) {
+      expect([word, isDoneWord(word), isCancelWord(word), isNoNumberWord(word), isGreetingWord(word)]).toEqual([word, false, false, false, false]);
+    }
+  });
+
+  it('writes a wrongly typed car name the way Dealersip does, and leaves unclear ones', () => {
+    const trims = ['Maruti Suzuki Wagon R VXI', 'Maruti Suzuki Alto 800 LXI', 'Maruti Suzuki Swift Dzire VXI', 'Hyundai Creta SX', 'Toyota Innova Crysta GX',
+      'Toyota Fortuner 4x2', 'Mahindra XUV700 AX5', 'Hyundai Aura S', 'Tata Tigor XZ'].map((name, id) => ({ id: id + 1, name }));
+    const model = (typed: string, make?: string) => spellLikeDealersip({ model: typed, ...(make ? { make } : {}) }, trims).model;
+    expect(model('wagnor vxi')).toBe('Wagon R vxi');
+    expect(model('alto800')).toBe('Alto 800');
+    expect(model('swift dezire')).toBe('swift Dzire');
+    expect(model('crata')).toBe('Creta');
+    expect(model('inova')).toBe('Innova');
+    expect(model('fortunar')).toBe('Fortuner');
+    expect(model('xuv 700')).toBe('XUV700');
+    expect(spellLikeDealersip({ make: 'maruthi', model: 'alto 800' }, trims)).toEqual({ make: 'Maruti', model: 'alto 800' });
+    expect(model('Aria', 'Tata')).toBe('Aria');
+    expect(model('Tiago', 'Tata')).toBe('Tiago');
+    expect(model('Nexon XZ')).toBe('Nexon XZ');
+    const variants = [{ id: 1, name: 'Tata Nexon XZ+ (DIESEL)' }];
+    expect(spellLikeDealersip({ model: 'nexon xz diesel' }, variants).model).toBe('nexon xz diesel');
+  });
+
+  it('reads a colour typed wrongly', () => {
+    const colour = questionFor('exteriorColor').ask;
+    for (const [typed, meant] of [['blak', 'Black'], ['wite', 'White'], ['gray', 'Grey'], ['Green', 'Green']]) {
+      expect(interpretAnswer(colour, typed)).toEqual({ consumed: true, details: { exteriorColor: meant } });
+    }
+  });
+
+  it('asks Groq when Gemini fails too, each with its own model', async () => {
+    const asked: Array<Record<string, unknown>> = [];
+    const service = (provider: string, model: string, works: boolean): VisionProvider => ({ provider, model, client: { chat: { completions: { create: vi.fn(async (body: Record<string, unknown>) => {
+      asked.push(body);
+      if (!works) throw new Error('down');
+      return { choices: [] };
+    }) } } } as never });
+    const both = chain([service('gemini', 'g', false), service('groq', 'q', true)]);
+    await both.client.chat.completions.create({ model: 'g', messages: [], chat_template_kwargs: {} } as never);
+    expect(asked.map((b) => b.model)).toEqual(['g', 'q']);
+    expect(asked.some((b) => 'chat_template_kwargs' in b)).toBe(false);
+    expect(backupProvider({ provider: 'nvidia' }, { GROQ_API_KEY: 'k' })).toMatchObject({ provider: 'groq', model: 'qwen/qwen3.8-27b' });
+  });
+
+  it('uses the second AI key when the first is out of quota or wrong', async () => {
+    const answering = (status?: number) => ({ chat: { completions: { create: vi.fn(async () => {
+      if (status) throw Object.assign(new Error('refused'), { status });
+      return { choices: [] };
+    }) } } });
+    const second = answering();
+    await rotateKeys([answering(429), second] as never).chat.completions.create({ model: 'm', messages: [] });
+    expect(second.chat.completions.create).toHaveBeenCalledTimes(1);
+    const unused = answering();
+    await expect(rotateKeys([answering(500), unused] as never).chat.completions.create({ model: 'm', messages: [] })).rejects.toThrow('refused');
+    expect(unused.chat.completions.create).not.toHaveBeenCalled();
   });
 });
