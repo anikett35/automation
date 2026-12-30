@@ -34,10 +34,10 @@ describe('stock sheet', () => {
     const img = (folder: string, n: number) => `https://app.dealersip.com/PortalImages/OrooFiles/${folder}/cjf-${n}.jpg`;
     const html = [
       `<img src="https://app.dealersip.com/PortalImages/OrooFiles/logo.png">`,
-      ...[1, 2, 3, 4, 5, 6].map((n) => `<a href="${img('stockimages', n)}"><img src="${img('thumbnails', n)}"></a>`),
+      ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((n) => `<a href="${img('stockimages', n)}"><img src="${img('thumbnails', n)}"></a>`),
       `<img src="${img('stockimages', 1)}">`,
     ].join('\n');
-    expect(photoLinksFromPage(html)).toEqual([1, 2, 3, 4, 5].map((n) => img('stockimages', n)));
+    expect(photoLinksFromPage(html)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => img('stockimages', n)));
     expect(photoLinksFromPage('<html>no photos</html>')).toEqual([]);
   });
 
@@ -50,12 +50,12 @@ describe('stock sheet', () => {
     expect(await listingPhotos('https://x', (async () => { throw new Error('down'); }) as never, { attempts: 2, waitMs: 0 })).toEqual([]);
   });
 
-  it('saves up to five of the dealer photos and keeps the links that worked', async () => {
+  it('saves up to ten of the dealer photos and keeps the links that worked', async () => {
     const photo = { bytes: new Uint8Array([1, 2, 3]), mimeType: 'image/jpeg; charset=binary' };
     let n = 0;
     const fetcher = vi.fn(async () => (++n === 2 ? json({}, 500) : json({ ok: true, url: `https://lh3.googleusercontent.com/d/p${n}` })));
-    expect(await savePhotos(cfg, 'NONUM1', Array(7).fill(photo), fetcher as never)).toEqual([1, 3, 4, 5].map((i) => `https://lh3.googleusercontent.com/d/p${i}`));
-    expect(fetcher).toHaveBeenCalledTimes(5);
+    expect(await savePhotos(cfg, 'NONUM1', Array(12).fill(photo), fetcher as never)).toEqual([1, 3, 4, 5, 6, 7, 8, 9, 10].map((i) => `https://lh3.googleusercontent.com/d/p${i}`));
+    expect(fetcher).toHaveBeenCalledTimes(10);
     const body = JSON.parse(String((fetcher.mock.calls[0] as unknown as [string, RequestInit])[1].body));
     expect(body).toEqual({ secret: 's3cret', action: 'photo', name: 'NONUM1-1.jpg', mimeType: 'image/jpeg', data: 'AQID' });
   });

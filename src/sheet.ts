@@ -37,8 +37,8 @@ export interface StockRow {
   photos?: string;
 }
 
-/** Photos per car in the sheet, the same number the old-car import wrote. */
-export const PHOTOS_PER_CAR = 5;
+/** Photos per car in the sheet: as many as a car is posted with, and the most Wapkit keeps for one item. */
+export const PHOTOS_PER_CAR = 10;
 
 const PHOTO_URL = /https:\/\/app\.dealersip\.com\/PortalImages\/[^"'\s<>)]+/g;
 

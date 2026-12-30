@@ -463,6 +463,7 @@ describe('automation', () => {
     a.stop();
     await a.processBatch(sender);
     expect(posts).toHaveLength(1);
+    expect(replies.join('\n')).toMatch(/sent\. The post shows there[^]*https:\/\/www\.(facebook|instagram)\.com\//); // the page, no promised link
     const { photos, igPhotos } = posts[0];
     expect(photos).toHaveLength(2);
     expect(igPhotos).toHaveLength(2);
@@ -729,13 +730,15 @@ km: 66000`));
     await a.onMessage(event('q2', 'image', '📎 Image received'));
     await a.onMessage(event('q3', 'text', 'rc: MH12AB1234'));
     await a.onMessage(event('q4', 'text', 'done'));
+    await a.onMessage(event('q4b', 'text', 'done')); // sent twice: one answer
     a.stop();
-    expect(acks).toHaveLength(1);
+    expect(acks).toHaveLength(2);
     expect(acks[0]).toContain('*Received.*');
+    expect(acks[1]).toContain('*Checking your car now.*'); // also when "Received" went out before it
     await a.processBatch(sender, true);
     await a.onMessage(event('q5', 'text', 'price: 450000')); // mid-conversation: the next question answers, no "Received"
     a.stop();
-    expect(acks).toHaveLength(1);
+    expect(acks).toHaveLength(2);
   });
 
   it('no RC sent: the number plate read from the photos is looked up; two different plates are not', async () => {

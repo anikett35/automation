@@ -339,7 +339,8 @@ export class CarAutomation {
     const ackKey = keys.acked(sender.botPhoneId, sender.from);
     if (isDoneWord(text)) {
       // Instant answer: reading photos and checking the RC can take a minute.
-      if (await this.store.set(ackKey, '1', { nx: true, ttlMs: 10 * 60_000 })) {
+      // Its own key: "Received" went out before it, and must not keep this answer back.
+      if (await this.store.set(`${ackKey}:done`, '1', { nx: true, ttlMs: 60_000 })) {
         await this.deps.reply(sender, replies.checking()).catch((e) => log.warn('reply_failed', { error: e }));
       }
       // A few seconds of grace: photos sent just before "done" can arrive after it (uploads are slower).
@@ -568,7 +569,8 @@ export class CarAutomation {
       const igPhotos = await Promise.all(withId.map((p) => this.photoLink(p.messageId!, 'instagram')));
       await this.deps.makePost({ caption, link, stockNumber, photos: urls, photoUrl: igPhotos[0], igPhotos, channels, replyTo });
       const where = [channels.facebook ? 'Facebook' : null, channels.instagram ? 'Instagram' : null].filter(Boolean).join(' and ');
-      return `*${where}:* sent. Links follow shortly.`;
+      const pages = [channels.facebook ? this.cfg.pages.facebook : '', channels.instagram ? this.cfg.pages.instagram : ''].filter(Boolean);
+      return [`*${where}:* sent. The post shows there in a few minutes.`, ...pages].join('\n');
     } catch (error) {
       log.error('make_post_failed', { error: error instanceof Error ? error.message : String(error) });
       // No "website listing is done" here: a social-only car is not on the website.

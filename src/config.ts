@@ -61,6 +61,8 @@ export interface Config {
   alertTemplate: { name: string; language: string };
   /** Capital Cars stock sheet (STOCK_SHEET_URL, STOCK_SHEET_SECRET, WAPKIT_INVENTORY_SYNC_URL). Empty url = off. */
   sheet: { url: string; secret: string; wapkitSyncUrl: string };
+  /** The dealer's public pages, shown after a car is sent there. */
+  pages: { facebook: string; instagram: string };
   /** This service's address as reachable from a phone, for the login link. Empty = no link. */
   publicUrl: string;
   /** Run the login-link Chrome without a window (Dealersip's captcha may refuse it). */
@@ -141,6 +143,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     alertTo: normalizePhone(env.ALERT_TO),
     alertTemplate: { name: env.ALERT_TEMPLATE ?? '', language: env.ALERT_TEMPLATE_LANGUAGE || 'en' },
     sheet: { url: (env.STOCK_SHEET_URL ?? '').trim(), secret: (env.STOCK_SHEET_SECRET ?? '').trim(), wapkitSyncUrl: (env.WAPKIT_INVENTORY_SYNC_URL ?? '').trim() },
+    pages: { facebook: env.FACEBOOK_PAGE_URL || 'https://www.facebook.com/capitalcarsngp', instagram: env.INSTAGRAM_PAGE_URL || 'https://www.instagram.com/capitalcars_nagpur' },
     publicUrl: (env.PUBLIC_URL ?? '').replace(/\/+$/, ''),
     loginBrowserHeadless: env.LOGIN_BROWSER_HEADLESS === '1' || env.LOGIN_BROWSER_HEADLESS === 'true',
     redisUrl: env.REDIS_URL ?? '',
