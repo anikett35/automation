@@ -26,6 +26,25 @@ import { cachePut, newPhotoId } from './media-store';
 
 const MAX_BODY = 1024 * 1024;
 const KEEPALIVE_MS = 4 * 60_000;
+const STAY_AWAKE_MS = 10 * 60_000;
+
+/**
+ * Render stops a free service after 15 minutes without a request from outside, and starting it again takes
+ * about a minute: the dealer's "hi" waits that long for the menu. A request to its own public address counts,
+ * so the service stays up. Render sets RENDER_EXTERNAL_URL itself; anywhere else nothing is called.
+ * Returns the function that stops it.
+ */
+export function stayAwake(address = process.env.RENDER_EXTERNAL_URL, request: typeof fetch = fetch): () => void {
+  if (!address) return () => {};
+  const url = `${address.replace(/\/+$/, '')}/health`;
+  const timer = setInterval(() => {
+    request(url, { signal: AbortSignal.timeout(30_000) })
+      .then((res) => { if (!res.ok) log.warn('stay_awake_failed', { status: res.status }); return res.arrayBuffer(); })
+      .catch((error) => log.warn('stay_awake_failed', { error }));
+  }, STAY_AWAKE_MS);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
 
 function readBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -76,7 +95,7 @@ export function createServer(automation: CarAutomation, cfg = loadConfig(), remo
 
       if (req.method === 'GET' && url.pathname === '/health') {
         const session = await automation.getSession();
-        return send(res, 200, { ok: true, problems: configProblems(cfg), dealersipSessionStored: !!session });
+        return send(res, 200, { ok: true, problems: configProblems(cfg), dealersipSessionStored: !!session, uptimeSeconds: Math.floor(process.uptime()) });
       }
 
       if (req.method === 'POST' && url.pathname === '/webhooks/wapkit') {
@@ -205,12 +224,14 @@ async function main() {
   void automation.keepAliveTick();
   void automation.aiTick();
   const keepAlive = setInterval(() => { void automation.keepAliveTick(); void automation.aiTick(); }, KEEPALIVE_MS);
+  const letSleep = stayAwake();
 
   const server = createServer(automation, cfg, remoteLogin);
   server.listen(cfg.port, () => log.info('listening', { port: cfg.port, store: cfg.redisUrl ? 'redis' : cfg.stateFile, resumedBatches: resumed }));
 
   const shutdown = () => {
     clearInterval(keepAlive);
+    letSleep();
     automation.stop();
     void remoteLogin?.stop();
     server.close(() => { void store.close().then(() => process.exit(0)); });

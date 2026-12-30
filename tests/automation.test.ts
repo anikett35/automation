@@ -16,7 +16,7 @@ import { backupProvider, chain, parseImageReading, readCarMessages, rotateKeys, 
 import { buildPurchaseFields, DealersipError, DealersipSessionExpiredError, extractToken, listingUrl, keepAlive, normalizeSessionCookie } from '../src/dealersip/client';
 import { CarAutomation, isCancelWord, isDoneWord, isGreetingWord, isNoNumberWord, type Deps, type Sender } from '../src/automation';
 import { interpretAnswer, numberedOptions, parseClient, questionFor, tappedChoice } from '../src/conversation';
-import { createServer } from '../src/server';
+import { createServer, stayAwake } from '../src/server';
 import { RemoteLogin } from '../src/remote-login';
 
 const BOT = '1275683485624949';
@@ -1502,6 +1502,22 @@ describe('conversation flow', () => {
 // ── HTTP server ─────────────────────────────────────────────────────────────────────────
 
 describe('server', () => {
+  it('calls its own public address so the host does not stop it, and nothing without one', async () => {
+    vi.useFakeTimers();
+    try {
+      const request = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(new Response('{}'));
+      const stop = stayAwake('https://car.test/', request as never);
+      await vi.advanceTimersByTimeAsync(20 * 60_000); // a failed call does not end it
+      expect(request.mock.calls.map((c) => c[0])).toEqual(['https://car.test/health', 'https://car.test/health']);
+      stop();
+      stayAwake('', request as never);
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('rejects unsigned webhooks, accepts signed ones, protects /admin', async () => {
     const store = new MemoryStore();
     const replies: string[] = [];
