@@ -54,6 +54,15 @@ export function normalizeRc(value: string | undefined | null): string | null {
 }
 
 /**
+ * The number plate in the form the website accepts as a VIN (11 letters and numbers or more). Used when the
+ * RC check gives no chassis number, so the dealer is not asked for one.
+ */
+export function plateAsVin(plate: string): string {
+  const vin = `RC${plate}`;
+  return vin.length >= 11 ? vin : `RCNO${plate}`;
+}
+
+/**
  * The number plate a "VIN" really is, or null for a real chassis number. Dealers asked for the VIN send
  * the plate again ("RCMH12AB1234"), and the website would show that as the chassis number.
  */

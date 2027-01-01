@@ -2,6 +2,7 @@
 // short lines, *bold* labels (WhatsApp formatting), a blank line between sections, no emoji.
 
 import type { RequiredField } from './dealersip/parse';
+import { plateInVin } from './dealersip/rc';
 
 export function rupees(n: number): string {
   return `Rs ${Math.round(n).toLocaleString('en-IN')}`;
@@ -226,7 +227,7 @@ export function readyToPost(r: {
     r.color ? `*Colour:* ${r.color}` : null,
     r.interior ? `*Interior:* ${r.interior}` : null,
     r.rc ? `*RC:* ${r.rc}` : null,
-    r.vin ? `*VIN:* ${r.vin}` : null,
+    r.vin ? `*VIN:* ${r.vin}${plateInVin(r.vin) ? ' (number plate)' : ''}` : null,
     r.owners ? `*Owner:* ${r.owners}` : null,
     r.insurance ? `*Insurance:* ${r.insurance}` : null,
     r.client ? `*Client:* ${r.client}` : null,

@@ -11,7 +11,7 @@ import { FileStore, MemoryStore, keys } from '../src/store';
 import { parseMessageReceived, verifySignature, WapkitClient, type MessageReceivedEvent } from '../src/wapkit';
 import { mergeDetails, missingFields, parseIndianNumber, parseKeyValueText } from '../src/dealersip/parse';
 import { matchTrim, parseTrimOptions, type TrimOption } from '../src/dealersip/trims';
-import { choosePlate, findRcInText, makeFromTrim, normalizeRc, parseRcResponse, plateInVin, rcDetails } from '../src/dealersip/rc';
+import { choosePlate, findRcInText, makeFromTrim, normalizeRc, parseRcResponse, plateAsVin, plateInVin, rcDetails } from '../src/dealersip/rc';
 import { backupProvider, chain, parseImageReading, readCarMessages, rotateKeys, type VisionProvider } from '../src/dealersip/vision';
 import { buildPurchaseFields, DealersipError, DealersipSessionExpiredError, extractToken, listingUrl, keepAlive, normalizeSessionCookie } from '../src/dealersip/client';
 import { asksToBuy, CarAutomation, isCancelWord, isDoneWord, isGreetingWord, isNoNumberWord, type Deps, type Sender } from '../src/automation';
@@ -1235,30 +1235,44 @@ describe('conversation flow', () => {
     expect(last().text).toContain('*Not listed on the website*');
   });
 
-  it('asks for the VIN when only the RC number is known: the website refuses a car without it', async () => {
+  it('uses the number plate as the VIN when the RC check finds none, and asks nothing', async () => {
     const down = async (_s: unknown, rc: string) => ({ rc, found: false, temporary: true, error: 'service down' });
     const a = make({ askClient: false }, { lookupRc: down as unknown as Deps['lookupRc'] });
-    const car = 'Ciaz 2014 black\nrc: MH12AB1234\nprice: 4.5 lakh\nkm: 66000\ninterior: beige';
     await a.onMessage(event('v1', 'image', '📎 Image received'));
-    await say(a, 'v2', car);
-    expect(last().text).toContain('*Send the VIN (chassis number)*');
-    expect(created).toHaveLength(0);
-    await say(a, 'v3', 'MA3ERLF1S00313131');
+    await say(a, 'v2', 'Ciaz 2014 black\nrc: MH49AC4222\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+    expect(last().text).toContain('*Ready to post*');
+    expect(last().text).toContain('*VIN:* RCMH49AC4222 (number plate)');
     await say(a, 'v4', '2');
     expect(created).toHaveLength(1);
-    expect(created[0].details).toMatchObject({ registration: 'MH12AB1234', vin: 'MA3ERLF1S00313131' });
+    expect(created[0].details).toMatchObject({ registration: 'MH49AC4222', vin: 'RCMH49AC4222' });
   });
 
-  it('posts to Facebook and Instagram only when there is an RC number but no VIN', async () => {
+  it('goes to the website also when the dealer adds "no vin" to a car with a number plate', async () => {
     const down = async (_s: unknown, rc: string) => ({ rc, found: false, temporary: true, error: 'service down' });
     const a = make({ askClient: false }, { lookupRc: down as unknown as Deps['lookupRc'] });
     await a.onMessage(event('s1', 'image', '📎 Image received'));
-    await say(a, 's2', 'Ciaz 2014 black\nrc: MH12AB1234\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
-    expect(last().text).toContain('*no vin*');
-    await say(a, 's3', 'no vin'); // posted at once: no "where to post" question
-    expect(created).toHaveLength(0);
-    expect(last().choices).toEqual([]);
-    expect(sent.map((m) => m.text).join('\n')).toContain('*Not listed on the website* (no VIN).');
+    await say(a, 's2', 'Ciaz 2014 black\nrc: MH49AC4333\nprice: 4.5 lakh\nkm: 66000\ninterior: beige\nno vin');
+    expect(last().text).toContain('*VIN:* RCMH49AC4333 (number plate)');
+  });
+
+  it('a real VIN typed by the dealer or found by a later RC check replaces the number plate', async () => {
+    let up = false;
+    const lookup = async (_s: unknown, rc: string) => (up ? parseRcResponse(rc, RC_SAMPLE) : { rc, found: false, temporary: true, error: 'service down' });
+    const held = async () => JSON.parse((await store.get(keys.pending(BOT, DEALER)))!).details.vin;
+    const a = make({ askClient: false }, { lookupRc: lookup as unknown as Deps['lookupRc'] });
+    await a.onMessage(event('q1', 'image', '📎 Image received'));
+    await say(a, 'q2', 'model: Maruti Suzuki Baleno DELTA\nyear: 2019\nrc: MH12AB1234\nkm: 66000');
+    expect(await held()).toBe('RCMH12AB1234');
+    await say(a, 'q3', 'vin: MA3ERLF1S00313131');
+    expect(await held()).toBe('MA3ERLF1S00313131');
+    await store.del(keys.pending(BOT, DEALER));
+    await a.onMessage(event('q4', 'image', '📎 Image received'));
+    await say(a, 'q5', 'model: Maruti Suzuki Baleno DELTA\nyear: 2019\nrc: MH12AB1234\nkm: 66000');
+    expect(await held()).toBe('RCMH12AB1234');
+    up = true;
+    await store.del(keys.rc('MH12AB1234')); // the failed check is kept for two minutes
+    await say(a, 'q6', 'km: 67000');
+    expect(await held()).toBe('MA3TESTVIN0000001');
   });
 
   it('tells the dealer why the website refused a car', async () => {
@@ -1438,28 +1452,20 @@ describe('conversation flow', () => {
     expect(nameAsTyped({ make: 'Mahindra', model: 'XUV500', variant: 'W4' }, ['Mahindra XUV500\n2017\n1st owner'])).toBe('Mahindra XUV500');
   });
 
-  it('a number plate is looked up first, and is used as the VIN when the dealer chooses that', async () => {
+  it('a plate typed as the VIN is taken as the plate, in every way dealers write it', async () => {
     const down = async (_s: unknown, rc: string) => ({ rc, found: false, temporary: true, error: 'service down' });
-    for (const typed of ['1', 'RCMH49AC4222', 'rc:MH49AC4222', 'MH49AC4222', 'RC MH 49 AC 4222', 'vin: MH49AC4222', 'VIN MH49AC4222']) {
+    for (const typed of ['RCMH49AC4222', 'rc:MH49AC4222', 'MH49AC4222', 'RC MH 49 AC 4222', 'vin: MH49AC4222', 'VIN MH49AC4222']) {
       const a = make({ askClient: false }, { lookupRc: down as unknown as Deps['lookupRc'] });
       await store.del(keys.pending(BOT, DEALER), keys.batch(BOT, DEALER));
       await a.onMessage(event(`p1${typed}`, 'image', '📎 Image received'));
-      await say(a, `p2${typed}`, 'Ciaz 2014 black\nrc: MH49AC4222\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
-      expect(last().text).toContain('*Send the VIN (chassis number)*');
-      expect(JSON.parse((await store.get(keys.pending(BOT, DEALER)))!).details.vin).toBeUndefined();
+      await say(a, `p2${typed}`, 'Ciaz 2014 black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+      expect(last().text).toContain('*Send the RC number or the VIN*');
       await say(a, `p3${typed}`, typed);
-      expect([typed, last().text]).toEqual([typed, expect.not.stringContaining('*Send the VIN')]);
+      expect([typed, last().text]).toEqual([typed, expect.stringContaining('*Ready to post*')]);
       expect(JSON.parse((await store.get(keys.pending(BOT, DEALER)))!).details).toMatchObject({ registration: 'MH49AC4222', vin: 'RCMH49AC4222' });
     }
     expect(created).toHaveLength(0);
-  });
-
-  it('a plate that was not looked up yet is not used as the VIN', () => {
-    expect(interpretAnswer({ field: 'vin', choices: [] }, 'MH49AC4222').details).toEqual({ registration: 'MH49AC4222' });
-    const noted = questionFor('vin', { rc: 'MH49AC4222' }).ask;
-    expect(interpretAnswer(noted, 'MH31FR8937').details).toEqual({ registration: 'MH31FR8937' });
-    expect(interpretAnswer(noted, 'MA3ERLF1S00313131').details).toEqual({ vin: 'MA3ERLF1S00313131' });
-    expect(interpretAnswer(noted, '2').noVin).toBe(true);
+    expect(['MH49AC4222', 'DL1C1234'].map(plateAsVin)).toEqual(['RCMH49AC4222', 'RCNODL1C1234']);
   });
 
   it('a real chassis number is still a VIN', () => {

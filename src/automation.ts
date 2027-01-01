@@ -40,7 +40,7 @@ import {
   type Ask, type Choice, type Question,
   whichCarQuestion,
 } from './conversation';
-import { choosePlate, findRcInText, lookupRc, normalizeRc, rcDetails, type RcInfo } from './dealersip/rc';
+import { choosePlate, findRcInText, lookupRc, normalizeRc, plateAsVin, plateInVin, rcDetails, type RcInfo } from './dealersip/rc';
 
 /** Message types whose content is text the dealer wrote or tapped. */
 const TEXT_TYPES = new Set(['text', 'interactive', 'button']);
@@ -761,7 +761,7 @@ export class CarAutomation {
         .filter((t) => t && t.trim());
 
       // Answers to the open question ("54000", "2", a tap) need no AI reading.
-      const answer: { details: CarDetails; action?: 'post' | 'change' | 'cancel'; channels?: Channels; changeField?: RequiredField; trim?: { id: number; name: string }; other?: boolean; client?: string | 'skip'; clientTyping?: boolean; ownName?: boolean; noVin?: boolean; which?: number; any: boolean } = { details: {}, any: false };
+      const answer: { details: CarDetails; action?: 'post' | 'change' | 'cancel'; channels?: Channels; changeField?: RequiredField; trim?: { id: number; name: string }; other?: boolean; client?: string | 'skip'; clientTyping?: boolean; ownName?: boolean; which?: number; any: boolean } = { details: {}, any: false };
       const texts: string[] = [];
       for (const t of allTexts) {
         const r = interpretAnswer(pending?.ask, t);
@@ -776,7 +776,6 @@ export class CarAutomation {
         if (r.client !== undefined) answer.client = r.client;
         if (r.clientTyping) answer.clientTyping = true;
         if (r.ownName) answer.ownName = true;
-        if (r.noVin) answer.noVin = true;
         if (r.which !== undefined) answer.which = r.which;
       }
       if (answer.action === 'cancel') {
@@ -924,13 +923,14 @@ export class CarAutomation {
       const described = sent ?? identify(held?.details);
       const rcMismatch = !!(rc?.found && differentCars(identify(fromRc), described, trimOptions));
       const rcIsNew = !!rc && normalizeRc(held?.details.registration) !== rc.rc;
+      const heldVin = plateInVin(held?.details.vin) ? undefined : held?.details.vin; // a real one, not the plate
       if (rcMismatch) {
         notes.push(replies.rcMismatch(rc!.rc, identify(fromRc)?.label ?? 'different car', described?.label ?? 'different car'));
         fromRc = null;
       } else if (rc && !rc.found) {
         // Said once, and again on "done": repeating it above every question confused the dealer.
         if (asked || rcIsNew) notes.push(rc.temporary ? replies.rcUnavailable(rc.rc) : replies.rcNotFound(rc.rc, rc.error));
-      } else if (rc?.found && (rcIsNew || (rc.vin && !held?.details.vin))) { // shown once, also when a later retry works
+      } else if (rc?.found && (rcIsNew || (rc.vin && !heldVin))) { // shown once, also when a later retry works
         notes.push(replies.rcFound(rc.rc, [rc.trimName ?? rc.makerModel, rc.year, rc.fuel, rc.vin && `VIN ${rc.vin}`].filter(Boolean).join(', ')));
       }
       const rcColor = fromRc?.exteriorColor;
@@ -949,6 +949,12 @@ export class CarAutomation {
       if (!details.exteriorColor && rcColor) details.exteriorColor = rcColor;
       if (rcMismatch) delete details.registration;
       else if (rcNumber) details.registration = rcNumber; // "MH 12 AB 1234" -> "MH12AB1234"
+      // No chassis number known: the number plate takes its place, so the dealer is never asked for a VIN
+      // once the plate is known. A real VIN that a later RC check finds replaces it.
+      if (!details.vin || plateInVin(details.vin)) {
+        if (details.registration) details.vin = plateAsVin(details.registration);
+        else delete details.vin;
+      }
       // A corrected model ("model: Mahindra Thar LX") drops the variant read for the old model.
       if ((keyValue.model || answer.details.model) && !keyValue.variant) delete details.variant;
       // Conflict 4: a price that cannot be right (Rs 100, Rs 50 crore) is never posted.
@@ -998,7 +1004,7 @@ export class CarAutomation {
       if (trim && trim.score === 100) delete details.variant;
       const picked = !!answer.trim || (typedModel && trim?.score === 100) || chosenBefore;
       // The RC names another variant than the one the dealer chose: say which one will be posted.
-      if (picked && trim && rc?.found && !rcMismatch && rc.trimId && rc.trimId !== trim.trim.id && (rcIsNew || !held?.details.vin)) {
+      if (picked && trim && rc?.found && !rcMismatch && rc.trimId && rc.trimId !== trim.trim.id && (rcIsNew || !heldVin)) {
         notes.push(replies.modelKept(trim.trim.name));
       }
       const title = trim ? [details.year, trim.trim.name].filter(Boolean).join(' ') : carTitle(details);
@@ -1022,7 +1028,7 @@ export class CarAutomation {
       // Remembered on the pending car: the "no number" text is only in the message that said it.
       // "no number" is an answer to the open RC / VIN question, so it is never "nothing new".
       // Also as one part of a line: "4.4 lakh, 54000 km, no vin".
-      const saidNoNumber = !!answer.noVin || texts.some((t) => t.split(/[\n,;]+/).some(isNoNumberWord));
+      const saidNoNumber = texts.some((t) => t.split(/[\n,;]+/).some(isNoNumberWord));
       const noNumber = !!held?.noNumber || saidNoNumber;
       // The website refuses a car without a VIN ("VIN is required"), even with its RC number.
       // "no number" = no VIN: such a car goes to Facebook / Instagram only.

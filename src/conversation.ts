@@ -49,8 +49,6 @@ export interface Answer {
   clientTyping?: boolean;
   /** Dealer kept their own name for a model that is not in the Dealersip list. */
   ownName?: boolean;
-  /** Dealer has no VIN: Facebook and Instagram only. */
-  noVin?: boolean;
   /** Which of the cars found in one batch this is (its place in the list). */
   which?: number;
 }
@@ -132,8 +130,7 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
   }
   // "price: 450000" / "km: 54000" lines name their own field: the normal reading handles them, so
   // they are never taken as the answer to a different question.
-  // The plate sent again at the VIN question ("rc: MH12AB1234") is an answer to it.
-  if (/^\s*[a-z][a-z _]{0,20}\s*[:=]/i.test(raw) && !tappedChoice(raw) && !(ask.field === 'vin' && plateInVin(raw))) return NOT_AN_ANSWER;
+  if (/^\s*[a-z][a-z _]{0,20}\s*[:=]/i.test(raw) && !tappedChoice(raw)) return NOT_AN_ANSWER;
   const choice = choiceFor(ask, raw);
   // A tap from an earlier message: Cancel always works; any other old tap is used up without
   // meaning anything (never read as a model name or a colour), and the open question is asked again.
@@ -208,12 +205,8 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
       return value ? { consumed: true, details: { [ask.field]: value } as CarDetails } : NOT_AN_ANSWER;
     }
     case 'vin': {
-      if (choice?.id === 'car_no_vin') return { consumed: true, noVin: true };
-      // The dealer may use the number plate in place of the VIN: the website accepts it with "RC" in front.
-      // Only the plate that was already looked up: a new one is looked up first, which can give the real VIN.
-      const noted = ask.choices.find((c) => c.id.startsWith(PLATE_AS_VIN));
-      const rc = choice && choice === noted ? noted.id.slice(PLATE_AS_VIN.length) : plateInVin(raw);
-      if (rc) return { consumed: true, details: { registration: rc, ...(noted?.id === `${PLATE_AS_VIN}${rc}` ? { vin: `RC${rc}` } : {}) } };
+      const rc = plateInVin(raw);
+      if (rc) return { consumed: true, details: { registration: rc } };
       const vin = raw.toUpperCase().replace(/[\s-]/g, '');
       return /^[A-Z0-9]{11,20}$/.test(vin) && /\d/.test(vin) ? { consumed: true, details: { vin } } : NOT_AN_ANSWER;
     }
@@ -326,18 +319,9 @@ export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOpt
     case 'interiorColor':
       return { ask: { field, choices: withOther(INTERIOR.map((c) => ({ id: `car_interior_${c.toLowerCase()}`, title: c }))) }, text: '*Interior colour?*' };
     case 'vin':
-      if (opts.rc) {
-        return {
-          ask: { field, choices: [{ id: `${PLATE_AS_VIN}${opts.rc}`, title: 'Use number plate', description: 'Website, Facebook and Instagram' }, { id: 'car_no_vin', title: 'No VIN now', description: 'No VIN: post on Facebook and Instagram only' }] },
-          text: `*Send the VIN (chassis number)*\nRC ${opts.rc} is noted. That is the number plate. The website also needs the VIN: 17 letters and numbers, on the RC book and the insurance paper.\n\nNo VIN? Choose *Use number plate*, or type *no vin*.`,
-        };
-      }
       return plain('*Send the RC number or the VIN*\nexample: MH12AB1234\nWith the RC number, model, year and VIN are filled automatically.\n\nNo RC or VIN yet? Type *no number* and the car goes to Facebook and Instagram only (not on the website).');
   }
 }
-
-/** Id of the choice that posts the number plate as the VIN; the plate follows it. */
-const PLATE_AS_VIN = 'car_plate_vin_';
 
 /** Where to post. Website is always done (Dealersip). The caption is always made by the bot. */
 export const CHANNEL_CHOICES: Record<string, Channels> = {
