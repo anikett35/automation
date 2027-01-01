@@ -1452,6 +1452,24 @@ describe('conversation flow', () => {
     expect(nameAsTyped({ make: 'Mahindra', model: 'XUV500', variant: 'W4' }, ['Mahindra XUV500\n2017\n1st owner'])).toBe('Mahindra XUV500');
   });
 
+  it('half a plate is never used as the VIN, and the whole plate sent after it goes on', async () => {
+    const down = async (_s: unknown, rc: string) => ({ rc, found: false, temporary: true, error: 'service down' });
+    for (const [n, stuck] of [['a', undefined], ['b', 'RCNOMH49']] as const) {
+      const a = make({ askClient: false }, { lookupRc: down as unknown as Deps['lookupRc'] });
+      await store.del(keys.pending(BOT, DEALER), keys.batch(BOT, DEALER));
+      await a.onMessage(event(`h1${n}`, 'image', '📎 Image received'));
+      await say(a, `h2${n}`, 'Ciaz 2014 black\nrc: MH49\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+      expect(last().text).toContain('*Send the RC number or the VIN*');
+      const held = JSON.parse((await store.get(keys.pending(BOT, DEALER)))!);
+      expect(held.details.vin).toBeUndefined();
+      // A car that an earlier version left with the broken VIN goes on too.
+      if (stuck) await store.set(keys.pending(BOT, DEALER), JSON.stringify({ ...held, details: { ...held.details, registration: 'MH49', vin: stuck } }));
+      await say(a, `h3${n}`, 'RCMH49BR4925');
+      expect(last().text).toContain('*Ready to post*');
+      expect(last().text).toContain('*VIN:* RCMH49BR4925 (number plate)');
+    }
+  });
+
   it('a plate typed as the VIN is taken as the plate, in every way dealers write it', async () => {
     const down = async (_s: unknown, rc: string) => ({ rc, found: false, temporary: true, error: 'service down' });
     for (const typed of ['RCMH49AC4222', 'rc:MH49AC4222', 'MH49AC4222', 'RC MH 49 AC 4222', 'vin: MH49AC4222', 'VIN MH49AC4222']) {

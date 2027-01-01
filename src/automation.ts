@@ -951,8 +951,10 @@ export class CarAutomation {
       else if (rcNumber) details.registration = rcNumber; // "MH 12 AB 1234" -> "MH12AB1234"
       // No chassis number known: the number plate takes its place, so the dealer is never asked for a VIN
       // once the plate is known. A real VIN that a later RC check finds replaces it.
-      if (!details.vin || plateInVin(details.vin)) {
-        if (details.registration) details.vin = plateAsVin(details.registration);
+      // Only a whole plate counts ("MH49" is half of one), and a VIN too short for the website is no VIN.
+      if (!details.vin || details.vin.length < 11 || plateInVin(details.vin)) {
+        const plate = normalizeRc(details.registration);
+        if (plate) details.vin = plateAsVin(plate);
         else delete details.vin;
       }
       // A corrected model ("model: Mahindra Thar LX") drops the variant read for the old model.
