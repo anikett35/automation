@@ -177,6 +177,27 @@ export function carsInBatch(parts: Array<{ source: 'photo' | 'card' | 'text'; de
   return found.length > 1 ? found : [];
 }
 
+/**
+ * The name the dealer wrote wins over a name guessed from a photo. A photo read as another model of the same
+ * make ("Exter" for a Venue) keeps only its other details. A photo of another make still counts as a second
+ * car, unless more photos show the make the dealer wrote.
+ */
+export function trustTypedName<T extends { source: string; details: CarDetails }>(parts: T[], typed: CarIdentity | null, trims: TrimOption[] = []): { parts: T[]; forNames: T[] } {
+  if (!typed?.model) return { parts, forNames: parts };
+  // "2015 Ritz VDI" has no make: the website list knows whose model it is.
+  const make = typed.make ?? trims.map((o) => tokens(o.name)).filter((w) => w.includes(typed.model!)).flatMap((w) => w.map((t) => MAKE_ALIASES[t])).find(Boolean);
+  if (!make) return { parts, forNames: parts };
+  const makeIn = (p: T) => (p.source === 'photo' ? identify(p.details)?.make : undefined);
+  const agree = parts.filter((p) => makeIn(p) === make).length;
+  const disagree = parts.filter((p) => makeIn(p) && makeIn(p) !== make).length;
+  const cleaned = parts.map((p) => {
+    if (makeIn(p) !== make || !differentCars(identify(p.details), { ...typed, make }, trims)) return p;
+    const { model: _model, variant: _variant, ...rest } = p.details;
+    return { ...p, details: rest };
+  });
+  return { parts: cleaned, forNames: agree > disagree ? cleaned.filter((p) => !makeIn(p) || makeIn(p) === make) : cleaned };
+}
+
 /** A car's details without what names the car. */
 export function withoutIdentity(d: CarDetails): CarDetails {
   const rest = { ...d };
@@ -243,7 +264,14 @@ export function modelChoiceOptions(options: TrimOption[], d: CarDetails, limit =
   const sameMake = options.filter((o) => !id?.make || tokens(o.name).some((w) => MAKE_ALIASES[w] === id.make));
   // Closest first: most typed model words in the trim name. A model not in Dealersip still gets
   // the same make's trims, so the dealer can pick the nearest one and the car still posts.
-  const scored = sameMake
+  // A petrol car is never offered a diesel version, when the list has others.
+  const fuels = ['petrol', 'diesel', 'cng', 'electric'];
+  const fuel = fuels.filter((f) => (d.fuel ?? '').toLowerCase().includes(f));
+  const rightFuel = sameMake.filter((o) => {
+    const named = fuels.filter((f) => tokens(o.name).includes(f));
+    return fuel.length === 0 || named.length === 0 || named.some((f) => fuel.includes(f));
+  });
+  const scored = (rightFuel.length ? rightFuel : sameMake)
     .map((o) => ({ o, overlap: words.filter((w) => tokens(o.name).includes(w)).length }))
     .filter((s) => id.make || s.overlap > 0)
     .sort((a, b) => b.overlap - a.overlap);
@@ -282,12 +310,18 @@ export function parseDealerText(text: string, correction = false): CarDetails {
       if (/[a-z]/i.test(rest) && !/\b(kms?|owner|price|insurance|transmission)\b/i.test(rest)) out.model = rest;
     }
     const year = line.match(/\b((?:19|20)\d{2})\b/);
-    if (!out.year && year && (/\b(mod[ae]l|year|mfg|reg\w*)\b/i.test(line) || /\d{1,2}[/-]\d{1,2}[/-](19|20)\d{2}/.test(line) || i <= 2)) {
+    // An insurance or PUC date is not the car's year.
+    const otherDate = /\b(insur\w*|valid\w*|puc|till|expir\w*)\b/i.test(line);
+    if (!out.year && year && (/\b(mod[ae]l|year|mfg)\b/i.test(line)
+      || (!otherDate && (/\breg\w*\b/i.test(line) || /\d{1,2}[/-]\d{1,2}[/-](19|20)\d{2}/.test(line) || i <= 2)))) {
       const y = Number(year[1]);
       if (y >= 1980 && y <= new Date().getFullYear() + 1) out.year = y;
     }
     const km = line.match(/(\d[\d,.]*\s*k?)\s*(?:kms?|kilomet\w*)\b/i);
-    if (!out.kilometers && km) out.kilometers = parseIndianNumber(km[1]);
+    // "model 2013 km 78 000": the year stands before "km", the kilometres after it.
+    const kmAfter = line.match(/\bkms?\s*[:.-]?\s*(\d{1,3}(?:[ ,]\d{2,3})+|\d{4,6})\b/i);
+    const kmText = km && !(kmAfter && /^(19|20)\d{2}$/.test(km[1].trim())) ? km[1] : kmAfter?.[1].replace(/ /g, '');
+    if (!out.kilometers && kmText) out.kilometers = parseIndianNumber(kmText);
     const amount = line.match(/\d[\d,.]*\s*(?:lakhs?|lacs?|crores?|cr)\b/i)?.[0]
       ?? (PRICE_LINE.test(line) ? line.match(/\d[\d,.]{4,}/)?.[0] : undefined);
     if (!out.price && amount && !NOT_THE_PRICE.test(line)) out.price = parseIndianNumber(amount);

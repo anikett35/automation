@@ -84,7 +84,7 @@ const KEY_ALIASES: Record<string, keyof CarDetails> = {
   vin: 'vin', chassis: 'vin', chassis_no: 'vin',
   reg: 'registration', registration: 'registration', rc: 'registration', number: 'registration',
   rc_no: 'registration', rc_number: 'registration', reg_no: 'registration', registration_no: 'registration', vehicle_no: 'registration', car_no: 'registration',
-  owner: 'owners', owners: 'owners',
+  owner: 'owners', owners: 'owners', ownership: 'owners',
   insurance: 'insurance', insur: 'insurance', insu: 'insurance',
   notes: 'notes', features: 'notes',
 };
@@ -93,12 +93,14 @@ const KEY_ALIASES: Record<string, keyof CarDetails> = {
 export function parseKeyValueText(text: string): CarDetails {
   const out: CarDetails = {};
   let carName = '';
-  for (const line of String(text ?? '').split(/\r?\n/)) {
+  // Forwarded adverts put an emoji, not a new line, between the details.
+  const lines = String(text ?? '').replace(/[\p{Emoji_Modifier}\u200d\ufe0f]/gu, '').replace(/\p{Extended_Pictographic}/gu, '\n').split(/\r?\n/);
+  for (const line of lines) {
     // ":-" is one separator ("Insur :- Lapsed").
     const m = line.match(/^[\s▪•●◦*·\-]*([a-zA-Z][a-zA-Z _]{0,20}?)\s*(?::\s*-|[:=–—-])\s*(.+?)\s*$/);
     if (!m) continue;
     const label = m[1].trim().toLowerCase().replace(/\s+/g, '_');
-    if (label === 'car_name') { carName = unmarked(m[2]); continue; }
+    if (['car_name', 'vehicle', 'vehicle_name'].includes(label)) { carName = unmarked(m[2]); continue; }
     const key = KEY_ALIASES[label];
     if (!key) continue;
     assignField(out, key, unmarked(m[2]));
@@ -115,6 +117,12 @@ export function parseKeyValueText(text: string): CarDetails {
 function assignField(out: CarDetails, key: keyof CarDetails, raw: unknown) {
   if (raw === null || raw === undefined || raw === '') return;
   switch (key) {
+    case 'model': {
+      const s = String(raw).trim();
+      if (/^(19|20)\d{2}$/.test(s)) assignField(out, 'year', s); // "Model : 2009" is the year
+      else if (s) out.model = s;
+      return;
+    }
     case 'year': {
       const y = Number.parseInt(String(raw).match(/(19|20)\d{2}/)?.[0] ?? '', 10);
       if (y >= 1980 && y <= new Date().getFullYear() + 1) out.year = y;

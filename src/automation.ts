@@ -27,7 +27,7 @@ import { carTitle, mergeDetails, missingFields, parseKeyValueText, type CarDetai
 import { matchTrim, parseTrimOptions, tokens, type TrimOption } from './dealersip/trims';
 import { readCarMessages, type VisionImage, type VisionResult } from './dealersip/vision';
 import * as replies from './replies';
-import { badgeAsVariant, carsInBatch, differentCars, identify, missingFromList, modelChoiceOptions, nameAsTyped, parseDealerText, priceLooksWrong, saysAnotherCar, spellLikeDealersip, withoutIdentity } from './conflicts';
+import { badgeAsVariant, carsInBatch, differentCars, identify, missingFromList, modelChoiceOptions, nameAsTyped, parseDealerText, priceLooksWrong, saysAnotherCar, spellLikeDealersip, trustTypedName, withoutIdentity } from './conflicts';
 import { carCaption, facebookEnabled, type FacebookPhoto } from './facebook';
 import { makeEnabled, sendToMake, type MakePayload } from './make';
 import type { Channels } from './conversation';
@@ -51,6 +51,8 @@ const DONE_GRACE_MS = 4_000;
 const ANSWER_WAIT_MS = 3_000;
 /** Wapkit sends a message again after 1 minute when this server was still waking up. */
 const LATE_MESSAGES_MS = 75_000;
+/** A message handled this soon after a question was written before the question was read. */
+const JUST_ASKED_MS = 5_000;
 const BATCH_TTL_MS = 2 * 24 * 3600_000;
 const PENDING_TTL_MS = 2 * 24 * 3600_000;
 
@@ -435,12 +437,12 @@ export class CarAutomation {
 
   /** (Re)starts the sender's timer: the batch runs `delayMs` after their last message. */
   /** `asked`: the dealer sent "done", so a held car is checked and answered even with nothing new. */
-  schedule(sender: Sender, delayMs: number, asked = false) {
+  schedule(sender: Sender, delayMs: number, asked = false, requestedAt = this.deps.now()) {
     const id = senderId(sender);
     clearTimeout(this.timers.get(id));
     const timer = setTimeout(() => {
       this.timers.delete(id);
-      this.processBatch(sender, asked).catch((error) => log.error('batch_crashed', { leadId: sender.leadId, error }));
+      this.processBatch(sender, asked, requestedAt).catch((error) => log.error('batch_crashed', { leadId: sender.leadId, error }));
     }, delayMs);
     timer.unref?.();
     this.timers.set(id, timer);
@@ -676,6 +678,24 @@ export class CarAutomation {
     return true;
   }
 
+  /** What the dealer typed, without photos: the AI reader first, what it leaves out by the plain reader. */
+  private async readTyped(texts: string[]): Promise<CarDetails> {
+    const keyValue = mergeDetails(...texts.map(parseKeyValueText));
+    const plain = mergeDetails(...texts.map((t) => parseDealerText(t, true)));
+    const rc = findRcInText(texts);
+    let ai: CarDetails | undefined;
+    const open = texts.filter((t) => /\d/.test(t) && !onlyKeyValueLines(t));
+    if (open.length > 0) {
+      try {
+        const read = await this.deps.read({ texts: open, images: [], model: this.cfg.visionModel || undefined });
+        ai = (read.parts ?? []).find((p) => p.source === 'text')?.details;
+      } catch (error) {
+        log.warn('typed_text_not_read', { error });
+      }
+    }
+    return mergeDetails(plain, ai, keyValue, rc ? { registration: rc } : null);
+  }
+
   /** Downloads the photos not yet in hand, a few at a time: one by one made posting slow. */
   private async fetchPhotos(ids: string[], into: Map<string, { id: string; bytes: Uint8Array; mimeType: string }>): Promise<void> {
     const missing = ids.filter((id) => !into.has(id));
@@ -717,12 +737,12 @@ export class CarAutomation {
 
   // ── Listing ───────────────────────────────────────────────────────────────────────────
 
-  async processBatch(sender: Sender, asked = false): Promise<void> {
+  async processBatch(sender: Sender, asked = false, requestedAt = this.deps.now()): Promise<void> {
     const { botPhoneId, from, leadId } = sender;
     const lockKey = keys.lock(botPhoneId, from);
     const token = `${this.deps.now()}-${Math.random()}`;
     if (!(await this.store.set(lockKey, token, { nx: true, ttlMs: LOCK_MS }))) {
-      this.schedule(sender, 30_000, asked); // another run for this dealer is in progress
+      this.schedule(sender, 30_000, asked, requestedAt); // another run for this dealer is in progress
       return;
     }
 
@@ -731,6 +751,8 @@ export class CarAutomation {
       const ids = await this.store.lrange(batchKey);
       const pendingRaw = await this.store.get(keys.pending(botPhoneId, from));
       let pending: PendingCar | null = pendingRaw ? JSON.parse(pendingRaw) : null;
+      // "done" sent before the open question went out was answered by that question: it is not asked twice.
+      if (asked && pending?.ask && pending.askedAt > requestedAt) asked = false;
       // Nothing new and no held car: nothing to do. A held car with no new messages ("done") is
       // checked again, e.g. after a Dealersip model was added or the matching improved.
       if (ids.length === 0 && !(pending && asked)) {
@@ -738,7 +760,7 @@ export class CarAutomation {
         // answer it, never leave "Checking your car now" without a follow-up.
         if (asked && !pending) {
           if (await this.store.set(keys.late(botPhoneId, from), '1', { nx: true, ttlMs: 5 * 60_000 })) {
-            this.schedule(sender, LATE_MESSAGES_MS, true);
+            this.schedule(sender, LATE_MESSAGES_MS, true, requestedAt);
             log.info('done_waits_for_late_messages', { leadId });
             return;
           }
@@ -793,16 +815,18 @@ export class CarAutomation {
       if (pending?.candidates && pending.ask?.field === 'whichCar') {
         const chosen = answer.which === undefined ? undefined : pending.candidates[answer.which];
         if (!chosen) {
-          const typed = withoutIdentity(mergeDetails(...texts.map(parseKeyValueText)));
+          const typed = withoutIdentity(await this.readTyped(texts));
+          // Sent while the question was on its way: kept without asking the same again.
+          const justAsked = !asked && this.deps.now() - pending.askedAt < JUST_ASKED_MS;
           const kept: PendingCar = {
-            ...pending, askedAt: this.deps.now(),
+            ...pending, askedAt: justAsked ? pending.askedAt : this.deps.now(),
             photoMessageIds: Array.from(new Set([...pending.photoMessageIds, ...imageMessages.map((m) => m.id)])).slice(0, this.cfg.maxPhotos),
             candidates: pending.candidates.map((c) => ({ ...c, details: mergeDetails(c.details, typed) })),
           };
           await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(kept), { ttlMs: PENDING_TTL_MS });
           await this.store.lshift(batchKey, ids.length);
           for (const id of ids) if (!kept.photoMessageIds.includes(id)) await this.store.del(keys.message(id));
-          if (asked || imageMessages.length > 0 || texts.some((t) => looksLikeCar('text', t))) {
+          if (!justAsked && (asked || imageMessages.length > 0 || texts.some((t) => looksLikeCar('text', t)))) {
             const q = whichCarQuestion(pending.ask.choices.filter((c) => c.id.startsWith('car_which_')).map((c) => c.description ?? c.title));
             await this.deps.ask(sender, q.text, q.ask.choices);
           }
@@ -849,20 +873,28 @@ export class CarAutomation {
       }
 
       // What this batch says, source by source. Typed "key: value" lines win inside the text part.
-      const parts = (vision.parts ?? []).filter((p) => p.source !== 'text');
+      let parts = (vision.parts ?? []).filter((p) => p.source !== 'text');
       const aiText = (vision.parts ?? []).find((p) => p.source === 'text')?.details;
-      const plainText = hasCarInfo(aiText ?? {}) ? null : mergeDetails(...texts.map((t) => parseDealerText(t, !!pending)));
-      const textPart = spell(mergeDetails(plainText, aiText, keyValue));
+      const plainRead = mergeDetails(...texts.map((t) => parseDealerText(t, !!pending)));
+      const plainText = hasCarInfo(aiText ?? {}) ? null : plainRead;
+      // The AI read the text but left something out ("32,000 KM"): only the gaps are filled, never the name.
+      const gaps = plainText ? null : withoutIdentity(plainRead);
+      const textPart = spell(mergeDetails(gaps, plainText, aiText, keyValue));
       parts.push({ source: 'text', details: textPart });
 
       // Conflict 1: two different cars in one batch (e.g. a Kia card and a Harrier text).
       const typedCar = identify(textPart);
       // The car the dealer wrote comes first: a badly read photo is the usual reason for the second name.
       const isTyped = (car: NonNullable<typeof typedCar>) => Number(!!typedCar && !differentCars(car, typedCar, trimOptions));
-      const mixed = carsInBatch(parts, trimOptions).sort((a, b) => isTyped(b) - isTyped(a));
+      const trusted = trustTypedName(parts, typedCar, trimOptions);
+      if (trusted.parts.some((p, i) => p !== parts[i])) {
+        parts = trusted.parts;
+        vision = { ...vision, parts, details: mergeDetails(...parts.filter((p) => p.source !== 'text').map((p) => p.details), aiText) };
+      }
+      const mixed = carsInBatch(trusted.forNames, trimOptions).sort((a, b) => isTyped(b) - isTyped(a));
       if (mixed.length === 2 && !pending) {
         // Nothing has to be sent again: the photos are kept and the dealer says which car it is.
-        const plate = choosePlate(vision.plates ?? []);
+        const plate = findRcInText(texts) ?? choosePlate(vision.plates ?? []);
         const candidates = mixed.map((car) => {
           const same = (d: CarDetails) => { const id = identify(d); return !id || !differentCars(id, car, trimOptions); };
           const details = mergeDetails(...parts
@@ -939,6 +971,7 @@ export class CarAutomation {
       // Priority: typed "key: value" > RC record > AI reading > held car > defaults.
       const details = mergeDetails(
         this.cfg.dealersip.defaultInteriorColor ? { interiorColor: this.cfg.dealersip.defaultInteriorColor } : null,
+        gaps,
         held?.details,
         vision.details,
         plainText,

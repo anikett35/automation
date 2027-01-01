@@ -1371,17 +1371,20 @@ describe('conversation flow', () => {
   const VENUE_FORM = `<input name="__RequestVerificationToken" type="hidden" value="t" /><select name="intTrimID">${VENUE_TRIMS.map((t) => `<option value="${t.id}">${t.name}</option>`).join('')}</select>`;
   const VENUE_TEXT = 'Car name - Hyundai Venue\nCAR MODEL - SX\nYEAR - 2021\nKM - 72,000\nColour - Silver\nInterior - Black\nVIN - MALFC81DLMM123456\nPrice - 750000';
   const venueRead = {
-    details: { make: 'Hyundai', model: 'Exter' }, carPhotoIndexes: [0, 1], detailCardIndexes: [],
-    parts: [{ source: 'photo', index: 0, details: { make: 'Hyundai', model: 'Exter' } }, { source: 'photo', index: 1, details: {} }, { source: 'text', details: {} }],
+    details: { make: 'Kia', model: 'Seltos' }, carPhotoIndexes: [0, 1], detailCardIndexes: [],
+    parts: [{ source: 'photo', index: 0, details: { make: 'Kia', model: 'Seltos' } }, { source: 'photo', index: 1, details: {} }, { source: 'text', details: {} }],
   };
+  let clock = 0;
+  const venueOpen = () => venue();
   const venue = async () => {
     const read = vi.fn(async () => venueRead);
-    const a = make({ askClient: false }, { loadForm: async () => VENUE_FORM, read: read as unknown as Deps['read'] });
+    clock = Date.parse('2026-11-28T08:00:00Z');
+    const a = make({ askClient: false }, { loadForm: async () => VENUE_FORM, read: read as unknown as Deps['read'], now: () => clock });
     await a.onMessage(event('w1', 'image', '📎 Image received'));
     await a.onMessage(event('w2', 'image', '📎 Image received'));
     await say(a, 'w3', VENUE_TEXT);
     expect(last().text).toContain('*Which car is this?*');
-    expect(last().text).toMatch(/I see two names: Hyundai Venue and Hyundai Exter/); // the typed name first
+    expect(last().text).toMatch(/I see two names: Hyundai Venue and Kia Seltos/); // the typed name first
     expect(last().choices).toEqual(['car_which_0', 'car_which_1', 'car_cancel']);
     return { a, read };
   };
@@ -1397,11 +1400,104 @@ describe('conversation flow', () => {
     expect(created[0].details).toMatchObject({ year: 2021, kilometers: 72000, price: 750000 });
   });
 
+  // "Which car is this?" was asked for many cars only because a photo was read as a sister model.
+  let offered: string[] = [];
+  const batch = async (texts: string[], photos: Array<{ make?: string; model?: string }>, textDetails: object = {}, form = VENUE_FORM) => {
+    const read = vi.fn(async () => ({
+      details: Object.assign({}, ...photos, textDetails), carPhotoIndexes: photos.map((_, i) => i), detailCardIndexes: [],
+      parts: [...photos.map((details, index) => ({ source: 'photo', index, details })), { source: 'text', details: textDetails }],
+    }));
+    offered = [];
+    const a = make({ askClient: false }, {
+      loadForm: async () => form, read: read as unknown as Deps['read'],
+      ask: async (_s, text, choices) => { offered.push(...choices.map((c) => c.description ?? c.title)); sent.push({ text, choices: choices.map((c) => c.id) }); },
+    });
+    for (let i = 0; i < photos.length; i++) await a.onMessage(event(`b${i}`, 'image', '📎 Image received'));
+    for (const [i, t] of texts.entries()) await say(a, `bt${i}`, t);
+    return { a, read };
+  };
+
+  it('a photo read as a sister model of the typed car asks nothing: the typed name is used', async () => {
+    await batch([VENUE_TEXT], [{ make: 'Hyundai', model: 'Exter' }, {}]);
+    expect(sent.map((m) => m.text).join('\n')).not.toContain('Which car is this?');
+    expect(last().text).toContain('*Car:* Hyundai Venue SX');
+    expect(last().text).toContain('*Photos:* 2');
+  });
+
+  it('one photo read as another make, more photos with the typed make: no question, that photo is left out', async () => {
+    await batch([VENUE_TEXT], [{ make: 'Hyundai' }, { make: 'Kia', model: 'Seltos' }, { make: 'Hyundai' }]);
+    expect(last().text).toContain('*Car:* Hyundai Venue SX');
+    expect(last().text).toContain('*Photos:* 2');
+    expect(last().text).toContain('not used');
+  });
+
+  it('details sent while "Which car is this?" is open are kept', async () => {
+    const { a, read } = await venueOpen();
+    read.mockResolvedValueOnce({ details: {}, carPhotoIndexes: [], detailCardIndexes: [], parts: [{ source: 'text', details: { price: 290000 } }] } as never);
+    await say(a, 'k1', 'Venue sx model. 2013 km 78 000 second owner colour white price 290000');
+    await say(a, 'k2', 'MH12KT5970');
+    await say(a, 'k3', '1');
+    expect(last().text).toContain('*Year:* 2013');
+    expect(last().text).toContain('*Kilometres:* 78,000 km');
+    expect(last().text).toContain('*Price:* Rs 2,90,000');
+    expect(last().text).toContain('*RC:* MH12KT5970');
+  });
+
+  it('what the AI leaves out of a typed message is filled in', async () => {
+    await batch(['Venue SX,\n2025, JUN,\nDIESEL,\n1st OWNER,\n32,000 KM,\nprice 21 lakh'], [{ make: 'Hyundai' }], { make: 'Hyundai', model: 'Venue SX', exteriorColor: 'White', interiorColor: 'Black' });
+    expect(last().text).toContain('2025 Hyundai Venue SX');
+    expect(last().text).toContain('32,000 km');
+    expect(last().text).not.toContain('Which year');
+    expect(last().text).not.toContain('Send these in one message');
+  });
+
+  it('an insurance date is never taken as the year', async () => {
+    await batch(['Venue SX\nprice 5 lakh\nInsurance valid till 12/06/2026\n32,000 km'], [{ make: 'Hyundai' }], { make: 'Hyundai', model: 'Venue SX', exteriorColor: 'White', interiorColor: 'Black' });
+    expect(last().text).toContain('• Year');
+  });
+
+  it('a Maruti 800 is not taken for an Alto or a Zen', async () => {
+    const form = ALTO_FORM.replace('Maruti Suzuki 800 AC', 'Maruti Suzuki Zen LXI');
+    await batch(['Car name - Maruti Suzuki 800\nCAR MODEL - MPI BS III AC\nYEAR - 2014\nKM - 60000\nPrice - 90000\nColour - White\nInterior - Grey\nNumber - MH27AR8697'],
+      [{ make: 'Maruti Suzuki', model: 'Alto' }, { make: 'Maruti Suzuki', model: 'Zen' }], {}, form);
+    expect(last().text).not.toContain('Which car is this?');
+    expect(last().choices[0]).toBe('car_own');
+    expect(offered[0]).toContain('Maruti Suzuki 800');
+  });
+
+  it('a petrol car is not offered a diesel version', async () => {
+    const names = ['Hyundai i20 ASTA', 'Hyundai i20 ASTA (DIESEL)', 'Hyundai i20 ASTA (O) DIESEL', 'Hyundai i20 ASTA TURBO'];
+    const form = `<input name="__RequestVerificationToken" type="hidden" value="t" /><select name="intTrimID">${names.map((n, i) => `<option value="${700 + i}">${n}</option>`).join('')}</select>`;
+    await batch(['model: Hyundai i20 Elite VTVT\nyear: 2014\nkm: 66000\nprice: 451000\ncolour: Brown\ninterior: Black\nfuel: Petrol\nrc: MH30AA4885'], [{}], {}, form);
+    expect(offered.join('\n')).toContain('Hyundai i20 ASTA TURBO');
+    expect(offered.join('\n')).not.toContain('DIESEL');
+  });
+
+  it('photos that were on the way when the question went out are kept without asking again', async () => {
+    const { a } = await venueOpen();
+    const before = sent.length;
+    clock += 1_000;
+    await a.onMessage(event('p1', 'image', '📎 Image received'));
+    a.stop();
+    await a.processBatch(sender);
+    expect(sent.slice(before).map((m) => m.text).join('\n')).not.toContain('Which car is this?');
+  });
+
+  it('"done" sent before the question went out does not ask it twice', async () => {
+    const { a } = await venueOpen();
+    const before = sent.length;
+    await a.onMessage(event('d1', 'text', 'D'));
+    a.stop();
+    await a.processBatch(sender, true, -1); // the "done" is older than the question
+    expect(sent).toHaveLength(before);
+  });
+
   it('two names in one batch: more photos are kept, unclear text is silent, "done" asks again, 3 drops', async () => {
     const { a } = await venue();
     const before = sent.length;
     await say(a, 'x1', 'what happened');
     expect(sent).toHaveLength(before);
+    clock += 60_000;
     await a.onMessage(event('x2', 'image', '📎 Image received'));
     await say(a, 'x3', 'done');
     expect(last().text).toContain('*Which car is this?*');
