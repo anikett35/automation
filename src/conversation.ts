@@ -10,11 +10,11 @@
 import type { CarDetails, RequiredField } from './dealersip/parse';
 import { fixTyping, parseIndianNumber } from './dealersip/parse';
 import { closestWord } from './conflicts';
-import { normalizeRc } from './dealersip/rc';
+import { normalizeRc, plateInVin } from './dealersip/rc';
 import type { TrimOption } from './dealersip/trims';
 import { rupees } from './replies';
 
-export type AskField = RequiredField | 'many' | 'confirm' | 'change' | 'client' | 'clientNumber';
+export type AskField = RequiredField | 'many' | 'confirm' | 'change' | 'client' | 'clientNumber' | 'whichCar';
 
 export interface Choice {
   id: string;           // "car_..." so Wapkit's own flows never match it
@@ -47,6 +47,12 @@ export interface Answer {
   client?: string | 'skip';
   /** Dealer chose "Add client number": the next message is the number. */
   clientTyping?: boolean;
+  /** Dealer kept their own name for a model that is not in the Dealersip list. */
+  ownName?: boolean;
+  /** Dealer has no VIN: Facebook and Instagram only. */
+  noVin?: boolean;
+  /** Which of the cars found in one batch this is (its place in the list). */
+  which?: number;
 }
 
 const NOT_AN_ANSWER: Answer = { consumed: false };
@@ -139,6 +145,19 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
     return NOT_AN_ANSWER;
   }
 
+  if (ask.field === 'whichCar') {
+    if (choice?.id === 'car_cancel') return { consumed: true, action: 'cancel' };
+    const cars = ask.choices.filter((c) => c.id.startsWith('car_which_'));
+    if (choice) return { consumed: true, which: cars.indexOf(choice) };
+    // "same car", "yes": the car the dealer wrote, which is the first one.
+    if (YES.test(raw) || /^(it is |its )?(the )?same( car)?( only| hai| he)?\s*[.!]*$/i.test(raw)) return { consumed: true, which: 0 };
+    // "venue": the name of one of them.
+    const said = raw.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3);
+    const words = cars.map((c) => (c.description ?? c.title).toLowerCase().split(/[^a-z0-9]+/));
+    const named = raw.length <= 60 ? cars.filter((_, i) => said.some((w) => words[i].includes(w) && !words.some((other, j) => j !== i && other.includes(w)))) : [];
+    return named.length === 1 ? { consumed: true, which: cars.indexOf(named[0]) } : NOT_AN_ANSWER;
+  }
+
   if (ask.field === 'confirm') {
     const channels = CHANNEL_CHOICES[choice?.id ?? ''];
     if (channels) return { consumed: true, action: 'post', channels };
@@ -158,6 +177,7 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
 
   switch (ask.field) {
     case 'model': {
+      if (choice?.id === 'car_own') return { consumed: true, ownName: true };
       if (choice?.id.startsWith('car_trim_')) {
         const id = Number(choice.id.slice('car_trim_'.length));
         if (id > 0) return { consumed: true, trim: { id, name: choice.description ?? choice.title } };
@@ -187,8 +207,9 @@ export function interpretAnswer(ask: Ask | null | undefined, text: string): Answ
       return value ? { consumed: true, details: { [ask.field]: value } as CarDetails } : NOT_AN_ANSWER;
     }
     case 'vin': {
-      const rc = normalizeRc(raw);
-      if (rc && raw.replace(/[\s-]/g, '').length <= 11) return { consumed: true, details: { registration: rc } };
+      if (choice?.id === 'car_no_vin') return { consumed: true, noVin: true };
+      const rc = plateInVin(raw);
+      if (rc) return { consumed: true, details: { registration: rc } };
       const vin = raw.toUpperCase().replace(/[\s-]/g, '');
       return /^[A-Z0-9]{11,20}$/.test(vin) && /\d/.test(vin) ? { consumed: true, details: { vin } } : NOT_AN_ANSWER;
     }
@@ -240,8 +261,21 @@ export interface Question {
   text: string;
 }
 
+const short = (text: string, max: number) => (text.length > max ? text.slice(0, max - 1) + '…' : text);
+
+/** Two car names in one batch, often one car with a badly read photo: the dealer says which it is. */
+export function whichCarQuestion(labels: string[]): Question {
+  return {
+    ask: { field: 'whichCar', choices: [
+      ...labels.map((label, i) => ({ id: `car_which_${i}`, title: short(label, 20), description: label })),
+      { id: 'car_cancel', title: 'Two different cars', description: 'Two different cars: drop these and send one car at a time' },
+    ] },
+    text: `*Which car is this?*\nI see two names: ${labels.join(' and ')}.\nYour photos and details are kept. No need to send them again.`,
+  };
+}
+
 /** The single question for `field`. `modelOptions`: Dealersip trims to pick from. */
-export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOption[]; modelGiven?: string; noChoices?: boolean; rc?: string } = {}): Question {
+export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOption[]; modelGiven?: string; ownName?: string; noChoices?: boolean; rc?: string } = {}): Question {
   const plain = (text: string): Question => ({ ask: { field, choices: [] }, text });
   const withOther = (choices: Choice[]) => [...choices, { id: 'car_other', title: 'Other' }];
   if (opts.noChoices) {
@@ -258,15 +292,21 @@ export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOpt
   }
   switch (field) {
     case 'model': {
-      const options = (opts.modelOptions ?? []).slice(0, 9);
+      // A WhatsApp list holds 10 rows: the dealer's own name, the models and "Other".
+      const options = (opts.modelOptions ?? []).slice(0, opts.ownName ? 8 : 9);
       if (options.length === 0) {
         return plain(opts.modelGiven
           ? `*Which model is it?*\n"${opts.modelGiven}" is not in the Dealersip model list.\nType the exact model and variant, or add it in Dealersip first.`
           : `*Which car is it?*\nType the make, model and variant, example: Maruti Suzuki Baleno Delta${opts.rc ? '' : '\nOr send the RC number.'}`);
       }
       return {
-        ask: { field, choices: withOther(options.map((o) => ({ id: `car_trim_${o.id}`, title: o.name.length > 24 ? o.name.slice(0, 23) + '…' : o.name, description: o.name }))) },
-        text: opts.modelGiven
+        ask: { field, choices: withOther([
+          ...(opts.ownName ? [{ id: 'car_own', title: short(`Keep ${opts.ownName}`, 24), description: `${short(opts.ownName, 40)} (Facebook + Instagram only)` }] : []),
+          ...options.map((o) => ({ id: `car_trim_${o.id}`, title: short(o.name, 24), description: o.name })),
+        ]) },
+        text: opts.ownName
+          ? `*"${opts.modelGiven}" is not in the Dealersip model list.*\nThe first choice keeps your name, without the website.\nFor the website too, pick the closest model. If yours is not here, choose *Other* and type it.`
+          : opts.modelGiven
           ? `*"${opts.modelGiven}" is not in the Dealersip model list.*\nPick the right one. If yours is not here, choose *Other* and type it.`
           : '*Which exact model is it?*',
       };
@@ -282,7 +322,12 @@ export function questionFor(field: RequiredField, opts: { modelOptions?: TrimOpt
     case 'interiorColor':
       return { ask: { field, choices: withOther(INTERIOR.map((c) => ({ id: `car_interior_${c.toLowerCase()}`, title: c }))) }, text: '*Interior colour?*' };
     case 'vin':
-      if (opts.rc) return plain(`*Send the VIN (chassis number)*\nRC ${opts.rc} is noted, but the website also needs the VIN. It is on the RC book and the insurance paper.\n\nNo VIN now? Type *no vin* to post on Facebook and Instagram (not on the website).`);
+      if (opts.rc) {
+        return {
+          ask: { field, choices: [{ id: 'car_no_vin', title: 'No VIN now', description: 'No VIN: post on Facebook and Instagram only' }] },
+          text: `*Send the VIN (chassis number)*\nRC ${opts.rc} is noted. That is the number plate. The website also needs the VIN: 17 letters and numbers, on the RC book and the insurance paper.\n\nNo VIN now? Type *no vin*.`,
+        };
+      }
       return plain('*Send the RC number or the VIN*\nexample: MH12AB1234\nWith the RC number, model, year and VIN are filled automatically.\n\nNo RC or VIN yet? Type *no number* and the car goes to Facebook and Instagram only (not on the website).');
   }
 }

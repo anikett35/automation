@@ -177,6 +177,52 @@ export function carsInBatch(parts: Array<{ source: 'photo' | 'card' | 'text'; de
   return found.length > 1 ? found : [];
 }
 
+/** A car's details without what names the car. */
+export function withoutIdentity(d: CarDetails): CarDetails {
+  const rest = { ...d };
+  delete rest.make;
+  delete rest.model;
+  delete rest.variant;
+  return rest;
+}
+
+/**
+ * The car's name as the dealer wrote it: only words of make, model and variant that stand in the text,
+ * so a variant guessed from a photo is never taken for the dealer's. Undefined when no model was written.
+ */
+export function nameAsTyped(d: CarDetails, texts: string[]): string | undefined {
+  const said = new Set(texts.flatMap((t) => tokens(t)));
+  const model = identify(d)?.model;
+  if (!model || !said.has(model)) return undefined;
+  const words = [d.make, d.model, d.variant].filter(Boolean).join(' ').split(/\s+/);
+  const kept = words.filter((w, i) => tokens(w).every((t) => said.has(t) || !!MAKE_ALIASES[t])
+    && words.findIndex((x) => x.toLowerCase() === w.toLowerCase()) === i);
+  return kept.join(' ') || undefined;
+}
+
+/** A word of the typed name that none of the offered models has ("HTX", "GLC"): the list lacks this car. */
+export function missingFromList(typed: string | undefined, options: TrimOption[]): boolean {
+  // Only the same model counts: a Seltos HTX in the list does not make a Sonet HTX one.
+  const own = identify({ model: typed });
+  const offered = new Set(options.filter((o) => !own?.model || identify({ model: o.name })?.model === own.model).flatMap((o) => tokens(o.name)));
+  return tokens(typed ?? '').some((t) => /^[a-z]/.test(t) && t.length >= 2 && !MAKE_ALIASES[t] && !IGNORE.has(t) && !DESCRIPTIVE.test(t) && !offered.has(t));
+}
+
+/**
+ * Whether the picked Dealersip model says something else than the dealer wrote: another model ("GLC"
+ * picked as "AMG GT S"), or another variant of the same make's list ("HTX" picked as "HTK(O)").
+ */
+export function saysAnotherCar(typed: string | undefined, trimName: string, trims: TrimOption[]): boolean {
+  if (!typed) return false;
+  const own = identify({ model: typed });
+  const listed = identify({ model: trimName });
+  if (differentCars(own, listed, trims)) return true;
+  const named = new Set(tokens(trimName));
+  const make = listed?.make ?? own?.make;
+  const known = new Set(trims.map((o) => tokens(o.name)).filter((w) => !make || w.some((t) => MAKE_ALIASES[t] === make)).flat());
+  return tokens(typed).some((t) => /^[a-z]/.test(t) && t.length >= 2 && !MAKE_ALIASES[t] && !IGNORE.has(t) && !DESCRIPTIVE.test(t) && known.has(t) && !named.has(t));
+}
+
 export const PRICE_MIN = 50_000;
 export const PRICE_MAX = 50_000_000; // Rs 5 crore
 

@@ -1,6 +1,8 @@
 // Car details: one shape for everything we read from a dealer's WhatsApp messages,
 // whether it came from "key: value" text or from the AI reading a details card.
 
+import { plateInVin } from './rc';
+
 export interface CarDetails {
   make?: string;
   model?: string;
@@ -126,7 +128,9 @@ function assignField(out: CarDetails, key: keyof CarDetails, raw: unknown) {
     }
     case 'vin': {
       const vin = String(raw).toUpperCase().replace(/[^A-Z0-9]/g, '');
-      if (vin) out.vin = vin;
+      const plate = plateInVin(vin);
+      if (plate) out.registration ??= plate; // a number plate is never the chassis number
+      else if (vin) out.vin = vin;
       return;
     }
     case 'features': {

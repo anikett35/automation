@@ -106,6 +106,11 @@ export function buyAsk(): string {
   return '*Buy a car*\nWhich car do you want?\nType the model or your budget.\n\nExample: XUV700\nExample: automatic under 10 lakh\n\nTo go back, send *hi*.';
 }
 
+/** The dealer asked for a car ("Required Hyundai Venue") without the menu. */
+export function buyOn(car: string): string {
+  return `*Buy a car is on.*\nSend the car name once more, example: ${car || 'Hyundai Venue'}\n\nTo go back, send *hi*.`;
+}
+
 export function cancelled(): string {
   return '*Cancelled*\n\nThis car was dropped. Send the next car any time.';
 }
@@ -170,6 +175,11 @@ Send *done* later and RC ${rc} is checked again.`;
 
 export function ownModel(name: string): string {
   return `*${name}* is not in the Dealersip model list.\nIt goes to Facebook and Instagram with this name, not to the website. To list it on the website, add the model in Dealersip first.`;
+}
+
+/** The website only takes a model from its list; the posts carry the dealer's own name. */
+export function socialName(own: string, website: string): string {
+  return `*Name on Facebook and Instagram:* ${own}\n*Name on the website:* ${website}`;
 }
 
 export function modelKept(name: string): string {

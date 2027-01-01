@@ -27,7 +27,7 @@ import { carTitle, mergeDetails, missingFields, parseKeyValueText, type CarDetai
 import { matchTrim, parseTrimOptions, tokens, type TrimOption } from './dealersip/trims';
 import { readCarMessages, type VisionImage, type VisionResult } from './dealersip/vision';
 import * as replies from './replies';
-import { badgeAsVariant, carsInBatch, differentCars, identify, modelChoiceOptions, parseDealerText, priceLooksWrong, spellLikeDealersip } from './conflicts';
+import { badgeAsVariant, carsInBatch, differentCars, identify, missingFromList, modelChoiceOptions, nameAsTyped, parseDealerText, priceLooksWrong, saysAnotherCar, spellLikeDealersip, withoutIdentity } from './conflicts';
 import { carCaption, facebookEnabled, type FacebookPhoto } from './facebook';
 import { makeEnabled, sendToMake, type MakePayload } from './make';
 import type { Channels } from './conversation';
@@ -38,6 +38,7 @@ import { savePhotos, type StockPhoto, listingPhotos, markStockSold, requestWapki
 import {
   ASK_ORDER, DETAIL_NAMES, manyQuestion, changeQuestion, clientNumberQuestion, clientQuestion, confirmQuestion, interpretAnswer, numberedOptions, questionFor, summaryLine,
   type Ask, type Choice, type Question,
+  whichCarQuestion,
 } from './conversation';
 import { choosePlate, findRcInText, lookupRc, normalizeRc, rcDetails, type RcInfo } from './dealersip/rc';
 
@@ -79,6 +80,10 @@ export interface PendingCar {
   noNumber?: boolean;
   /** "Other" was chosen for the model: the next model typed is the dealer's own name for it. */
   otherModel?: boolean;
+  /** The car's name as the dealer wrote it, for the posts when the list has no such model. */
+  typedName?: string;
+  /** The cars one batch seemed to hold, while the dealer is asked which one it is. */
+  candidates?: Array<{ details: CarDetails; typedName?: string }>;
   /** The car's model is not in the Dealersip list: posted under the typed name, not on the website. */
   ownModel?: boolean;
 }
@@ -206,6 +211,22 @@ export function isCancelWord(text: string): boolean {
   return /^\s*(cancel|cancle|cancal|cansel|cancell|cancl|canel|cacel|cencel|stop listing|discard)(\s+(it|this|this car|car|karo|kar do|kardo))?(\s+(sir|bhai|ji))?\s*[.!]*\s*$/i.test(text);
 }
 
+const WANTS_CAR = /\b(required?|requirement|requird|want(?:ed)?|need(?:ed)?|looking for|chahiye|chaiye|chahie|chaiyye|pahije|pahijet)\b|चाहिए|चाहिये|पाहिजे/i;
+
+/** "Required Hyundai Venue", "venue chahiye": the dealer looks for a car, and has none to post. */
+export function asksToBuy(text: string): boolean {
+  const said = text.trim();
+  return WANTS_CAR.test(said) && said.length <= 120 && !said.includes('\n') && !findRcInText([said])
+    && Object.keys(parseKeyValueText(said)).length === 0 && (looksLikeCar('text', said) || said.split(/\s+/).length <= 6);
+}
+
+/** The car in "Required Hyundai venue", to show the dealer what to send. */
+function wantedCar(text: string): string {
+  return text.replace(new RegExp(WANTS_CAR.source, 'gi'), ' ')
+    .replace(/\b(i|we|a|an|the|mujhe|mala|muze|hai|sir|bhai|urgent(?:ly)?)\b/gi, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}.+ -]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+}
+
 /** Dealer says the car has no RC and no VIN: post to Facebook / Instagram only. */
 export function isNoNumberWord(text: string): boolean {
   return /^\s*(no ?(rc|vin|vim|number|no)( number| no)?|without (number|rc|vin)( number)?|(i )?(do not|don'?t|dont|not) (have|haved) (the |a )?(vin|rc|number)( number| no)?|(vin|rc)( number| no)? (nahi|nahin|nhi|not available)( hai| he)?|social only|no number yet)(\s+(sir|bhai|ji))?\s*[.!]*\s*$/i.test(text);
@@ -301,6 +322,15 @@ export class CarAutomation {
       await this.deps.reply(sender, replies.cancelled()).catch((e) => log.warn('reply_failed', { error: e }));
       log.info('batch_cancelled', { leadId: sender.leadId });
       return 'cancelled';
+    }
+
+    // "Required Hyundai Venue" with no car open is Buy, not a new car to post. The AI was off when this
+    // message came in, so the dealer sends the name once more.
+    if (!carOpen && TEXT_TYPES.has(message.type) && asksToBuy(text)) {
+      await this.store.set(modeKey, 'buy', { ttlMs: MODE_TTL_MS });
+      await this.switchAi(sender, true, true);
+      await this.deps.reply(sender, replies.buyOn(wantedCar(text))).catch((e) => log.warn('reply_failed', { error: e }));
+      return 'menu';
     }
 
     // Menu: with no car open, the dealer first chooses Sell (car posting) or Buy (buyer done reply).
@@ -700,7 +730,7 @@ export class CarAutomation {
       const batchKey = keys.batch(botPhoneId, from);
       const ids = await this.store.lrange(batchKey);
       const pendingRaw = await this.store.get(keys.pending(botPhoneId, from));
-      const pending: PendingCar | null = pendingRaw ? JSON.parse(pendingRaw) : null;
+      let pending: PendingCar | null = pendingRaw ? JSON.parse(pendingRaw) : null;
       // Nothing new and no held car: nothing to do. A held car with no new messages ("done") is
       // checked again, e.g. after a Dealersip model was added or the matching improved.
       if (ids.length === 0 && !(pending && asked)) {
@@ -731,7 +761,7 @@ export class CarAutomation {
         .filter((t) => t && t.trim());
 
       // Answers to the open question ("54000", "2", a tap) need no AI reading.
-      const answer: { details: CarDetails; action?: 'post' | 'change' | 'cancel'; channels?: Channels; changeField?: RequiredField; trim?: { id: number; name: string }; other?: boolean; client?: string | 'skip'; clientTyping?: boolean; any: boolean } = { details: {}, any: false };
+      const answer: { details: CarDetails; action?: 'post' | 'change' | 'cancel'; channels?: Channels; changeField?: RequiredField; trim?: { id: number; name: string }; other?: boolean; client?: string | 'skip'; clientTyping?: boolean; ownName?: boolean; noVin?: boolean; which?: number; any: boolean } = { details: {}, any: false };
       const texts: string[] = [];
       for (const t of allTexts) {
         const r = interpretAnswer(pending?.ask, t);
@@ -745,6 +775,9 @@ export class CarAutomation {
         if (r.other) answer.other = true;
         if (r.client !== undefined) answer.client = r.client;
         if (r.clientTyping) answer.clientTyping = true;
+        if (r.ownName) answer.ownName = true;
+        if (r.noVin) answer.noVin = true;
+        if (r.which !== undefined) answer.which = r.which;
       }
       if (answer.action === 'cancel') {
         await this.store.del(keys.pending(botPhoneId, from));
@@ -755,6 +788,29 @@ export class CarAutomation {
         return;
       }
       const imageMessages = messages.filter((m) => m.type === 'image').slice(0, this.cfg.maxPhotos + 2);
+
+      // "Which car is this?" is open: the answer makes that car the held one. Anything else sent
+      // meanwhile is added to what is kept, and the question is asked again.
+      if (pending?.candidates && pending.ask?.field === 'whichCar') {
+        const chosen = answer.which === undefined ? undefined : pending.candidates[answer.which];
+        if (!chosen) {
+          const typed = withoutIdentity(mergeDetails(...texts.map(parseKeyValueText)));
+          const kept: PendingCar = {
+            ...pending, askedAt: this.deps.now(),
+            photoMessageIds: Array.from(new Set([...pending.photoMessageIds, ...imageMessages.map((m) => m.id)])).slice(0, this.cfg.maxPhotos),
+            candidates: pending.candidates.map((c) => ({ ...c, details: mergeDetails(c.details, typed) })),
+          };
+          await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(kept), { ttlMs: PENDING_TTL_MS });
+          await this.store.lshift(batchKey, ids.length);
+          for (const id of ids) if (!kept.photoMessageIds.includes(id)) await this.store.del(keys.message(id));
+          if (asked || imageMessages.length > 0 || texts.some((t) => looksLikeCar('text', t))) {
+            const q = whichCarQuestion(pending.ask.choices.filter((c) => c.id.startsWith('car_which_')).map((c) => c.description ?? c.title));
+            await this.deps.ask(sender, q.text, q.ask.choices);
+          }
+          return;
+        }
+        pending = { ...pending, details: chosen.details, typedName: chosen.typedName, candidates: undefined, ask: undefined };
+      }
 
       const got = new Map<string, { id: string; bytes: Uint8Array; mimeType: string }>();
       await this.fetchPhotos(imageMessages.map((m) => m.id), got);
@@ -801,7 +857,34 @@ export class CarAutomation {
       parts.push({ source: 'text', details: textPart });
 
       // Conflict 1: two different cars in one batch (e.g. a Kia card and a Harrier text).
-      const mixed = carsInBatch(parts, trimOptions);
+      const typedCar = identify(textPart);
+      // The car the dealer wrote comes first: a badly read photo is the usual reason for the second name.
+      const isTyped = (car: NonNullable<typeof typedCar>) => Number(!!typedCar && !differentCars(car, typedCar, trimOptions));
+      const mixed = carsInBatch(parts, trimOptions).sort((a, b) => isTyped(b) - isTyped(a));
+      if (mixed.length === 2 && !pending) {
+        // Nothing has to be sent again: the photos are kept and the dealer says which car it is.
+        const plate = choosePlate(vision.plates ?? []);
+        const candidates = mixed.map((car) => {
+          const same = (d: CarDetails) => { const id = identify(d); return !id || !differentCars(id, car, trimOptions); };
+          const details = mergeDetails(...parts
+            .filter((p) => p.source === 'text' || same(p.details))
+            .map((p) => (same(p.details) ? p.details : withoutIdentity(p.details))));
+          if (!details.registration && plate) details.registration = plate;
+          return { details, ...(typedCar && same(textPart) ? { typedName: nameAsTyped(textPart, texts) } : {}) };
+        });
+        const photoMessageIds = vision.carPhotoIndexes.map((i) => downloaded[i]?.id).filter((id): id is string => !!id).slice(0, this.cfg.maxPhotos);
+        const q = whichCarQuestion(mixed.map((c) => c.label));
+        const kept: PendingCar = {
+          details: {}, photoMessageIds, askedAt: this.deps.now(), ask: q.ask, candidates,
+          ...(texts.some((t) => t.split(/[\n,;]+/).some(isNoNumberWord)) ? { noNumber: true } : {}),
+        };
+        await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(kept), { ttlMs: PENDING_TTL_MS });
+        await this.store.lshift(batchKey, ids.length);
+        for (const id of ids) if (!photoMessageIds.includes(id)) await this.store.del(keys.message(id));
+        await this.deps.ask(sender, q.text, q.ask.choices);
+        log.info('which_car_asked', { leadId, cars: mixed.map((c) => c.label) });
+        return;
+      }
       if (mixed.length > 0) {
         await this.store.lshift(batchKey, ids.length);
         for (const id of ids) await this.store.del(keys.message(id));
@@ -922,13 +1005,24 @@ export class CarAutomation {
       // The dealer chose "Other" and typed a model Dealersip does not have. Asking again would go
       // round for ever, so the typed name is used and the car goes to Facebook / Instagram only.
       const typingOwn = !!held?.otherModel && typedModel;
-      const ownModel = !trim && (!!held?.ownModel || (typingOwn && !inTrimList(details.model, trimOptions)));
+      const typedName = answer.details.model ? carTitle({ ...details, year: undefined }) : nameAsTyped(textPart, texts) ?? held?.typedName;
+      if (answer.ownName && typedName) { // the dealer's own words, without what a photo added
+        if (!typedName.toLowerCase().startsWith((details.make ?? '').toLowerCase())) delete details.make;
+        details.model = typedName;
+        delete details.variant;
+      }
+      const ownModel = !trim && (!!held?.ownModel || !!answer.ownName || (typingOwn && !inTrimList(details.model, trimOptions)));
       if (ownModel && !held?.ownModel) notes.push(replies.ownModel(carTitle(details)));
+      // The picked list model says another car than the dealer wrote: only the website gets the list name.
+      const fromList = !!answer.trim || (chosenBefore && !typedModel);
+      const postName = !trim ? carTitle({ ...details, year: undefined })
+        : fromList && saysAnotherCar(typedName, trim.trim.name, trimOptions) ? typedName! : trim.trim.name;
+      const nameNote = trim && postName !== trim.trim.name ? replies.socialName(postName, trim.trim.name) : null;
       // No RC and no VIN, and the dealer said so: post to Facebook / Instagram only (no website listing).
       // Remembered on the pending car: the "no number" text is only in the message that said it.
       // "no number" is an answer to the open RC / VIN question, so it is never "nothing new".
       // Also as one part of a line: "4.4 lakh, 54000 km, no vin".
-      const saidNoNumber = texts.some((t) => t.split(/[\n,;]+/).some(isNoNumberWord));
+      const saidNoNumber = !!answer.noVin || texts.some((t) => t.split(/[\n,;]+/).some(isNoNumberWord));
       const noNumber = !!held?.noNumber || saidNoNumber;
       // The website refuses a car without a VIN ("VIN is required"), even with its RC number.
       // "no number" = no VIN: such a car goes to Facebook / Instagram only.
@@ -947,6 +1041,7 @@ export class CarAutomation {
         ...(ownModel ? { ownModel: true } : {}),
         // Kept until a model is typed: a price sent in between does not lose the choice.
         ...((answer.other && held?.ask?.field === 'model') || (held?.otherModel && !typedModel) ? { otherModel: true } : {}),
+        ...(typedName ? { typedName } : {}),
         ...(client ? { client } : {}),
         ...(clientDone ? { clientDone: true } : {}),
         ...(trim && trim.score === 100 ? { trimId: trim.trim.id, trimName: trim.trim.name } : {}),
@@ -977,7 +1072,7 @@ export class CarAutomation {
       let question: Question | null = null;
       const lastField = held?.ask?.field;
       if (answer.changeField) question = questionFor(answer.changeField, { modelOptions: modelChoiceOptions(trimOptions, details, 9), modelGiven: details.model });
-      else if (answer.other && lastField && lastField !== 'many' && lastField !== 'confirm' && lastField !== 'change' && lastField !== 'client' && lastField !== 'clientNumber') question = questionFor(lastField, { noChoices: true });
+      else if (answer.other && lastField && lastField !== 'many' && lastField !== 'whichCar' && lastField !== 'confirm' && lastField !== 'change' && lastField !== 'client' && lastField !== 'clientNumber') question = questionFor(lastField, { noChoices: true });
       else if (answer.action === 'change') question = changeQuestion();
       else if (missing.length > 0) {
         const field = ASK_ORDER.find((f) => missing.includes(f))!;
@@ -986,7 +1081,7 @@ export class CarAutomation {
         const modelOptions = field === 'model' ? modelChoiceOptions(trimOptions, details, 9) : [];
         // Several typed details are asked together. A list of models to tap is asked on its own.
         if (missing.length > 1 && modelOptions.length === 0) question = manyQuestion(ASK_ORDER.filter((f) => missing.includes(f)));
-        else question = questionFor(field, { rc: details.registration, modelOptions, modelGiven: details.model ? carTitle(details) : undefined, noChoices: typing && field !== 'model' && field !== 'price' && field !== 'kilometers' && field !== 'year' && field !== 'vin' });
+        else question = questionFor(field, { rc: details.registration, modelOptions, modelGiven: details.model ? carTitle(details) : undefined, ownName: details.model && missingFromList(typedName, modelOptions) ? typedName : undefined, noChoices: typing && field !== 'model' && field !== 'price' && field !== 'kilometers' && field !== 'year' && field !== 'vin' });
       }
       if (question) {
         await this.store.set(keys.pending(botPhoneId, from), JSON.stringify(keep(question.ask)), { ttlMs: PENDING_TTL_MS });
@@ -1020,7 +1115,7 @@ export class CarAutomation {
         await this.deps.ask(sender, replies.readyToPost({
           trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
           color: details.exteriorColor, interior: details.interiorColor, rc: details.registration, vin: details.vin, photos: photoIds.length, owners: details.owners, insurance: details.insurance,
-          client, notes,
+          client, notes: nameNote ? [...notes, nameNote] : notes,
         }) + '\n\n' + q.text, q.ask.choices);
         log.info('waiting_for_confirm', { leadId });
         return;
@@ -1053,13 +1148,13 @@ export class CarAutomation {
         const day = indiaDate(this.deps.now());
         const stockNumber = `NONUM${day.compact}${String(this.deps.now() % 100000).padStart(5, '0')}`;
         const caption = carCaption({
-          trimName: trim?.trim.name ?? carTitle(details), year: details.year, price: details.price!,
+          trimName: postName, year: details.year, price: details.price!,
           kilometers: details.kilometers!, color: details.exteriorColor, rc: details.registration, link: null,
         });
         const socialNote = await this.postSocial(caption, socialPhotos, null, stockNumber, answer.channels ?? { facebook: true, instagram: true }, senderId(sender));
         await this.deps.reply(sender, `*${title}*\n*Not listed on the website* (${ownModel ? 'model not in the Dealersip list' : details.registration ? 'no VIN' : 'no RC or VIN'}).${client ? `\n*Client:* ${client}` : ''}\n${socialNote ?? ''}`);
-        await this.sendStoryCard(sender, details, trim?.trim.name ?? carTitle(details), socialPhotos, wasSent(socialNote));
-        await this.recordStock(sender, stockRowFor(details, trim?.trim.name ?? carTitle(details), stockNumber, null, day.iso), socialPhotos);
+        await this.sendStoryCard(sender, details, postName, socialPhotos, wasSent(socialNote));
+        await this.recordStock(sender, stockRowFor(details, postName, stockNumber, null, day.iso), socialPhotos);
         await this.store.del(keys.mode(sender.botPhoneId, sender.from)); // car posted: next message shows the menu
         log.info('social_only_posted', { leadId, photos: socialPhotos.length });
         return;
@@ -1091,7 +1186,7 @@ export class CarAutomation {
           const day = indiaDate(this.deps.now());
           const stockNumber = `SOCIAL${day.compact}${String(this.deps.now() % 100000).padStart(5, '0')}`;
           const caption = carCaption({
-            trimName: trim?.trim.name ?? carTitle(details), year: details.year, price: details.price!,
+            trimName: postName, year: details.year, price: details.price!,
             kilometers: details.kilometers!, color: details.exteriorColor, rc: details.registration, link: null,
           });
           socialNote = await this.postSocial(caption, socialPhotos, null, stockNumber, channels, senderId(sender));
@@ -1148,7 +1243,7 @@ export class CarAutomation {
       await this.persistCookie(session);
       const link = listingUrl(this.cfg.dealersip.siteUrl, details.make, trim!.trim.name, pid);
       const socialCaption = carCaption({
-        trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
+        trimName: postName, year: details.year, price: details.price!, kilometers: details.kilometers!,
         color: details.exteriorColor, rc: details.registration, link,
       });
       const channels = answer.channels ?? { facebook: true, instagram: true };
@@ -1156,10 +1251,10 @@ export class CarAutomation {
       await this.deps.reply(sender, replies.listed({
         trimName: trim!.trim.name, year: details.year, price: details.price!, kilometers: details.kilometers!,
         color: details.exteriorColor, rc: details.registration, pid, uploaded, photos: photoIds.length, link, client,
-        notes: [...notes.filter((n) => !n.startsWith('*From RC')), ...(socialNote ? [socialNote] : [])],
+        notes: [...notes.filter((n) => !n.startsWith('*From RC')), ...(nameNote ? [nameNote] : []), ...(socialNote ? [socialNote] : [])],
       }));
-      await this.sendStoryCard(sender, details, trim!.trim.name, fbPhotos, true);
-      await this.recordStock(sender, stockRowFor(details, trim!.trim.name, stockNumber, link, day.iso));
+      await this.sendStoryCard(sender, details, postName, fbPhotos, true);
+      await this.recordStock(sender, stockRowFor(details, postName, stockNumber, link, day.iso));
       await this.store.del(keys.mode(sender.botPhoneId, sender.from)); // car posted: next message shows the menu
       log.info('listed', { leadId, pid, trimId: trim!.trim.id, photos: uploaded });
     } catch (error) {

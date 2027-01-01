@@ -44,12 +44,22 @@ const STATES = new Set(['AN', 'AP', 'AR', 'AS', 'BR', 'CG', 'CH', 'DD', 'DL', 'D
 /** "mh 12 ab 1234" / "MH-12-AB-1234" -> "MH12AB1234"; null when it is not an Indian RC number. */
 export function normalizeRc(value: string | undefined | null): string | null {
   if (!value) return null;
-  const text = String(value).toUpperCase();
+  // "RCMH12AB1234": the plate written straight after the word RC.
+  const text = String(value).toUpperCase().replace(/\bRC(?=[A-Z]{2}\d)/g, 'RC ');
   const bh = text.match(BH_PLATE);
   if (bh) return `${bh[1]}BH${bh[3]}${bh[4]}`;
   const m = text.match(PLATE);
   if (!m || !STATES.has(m[1])) return null;
   return `${m[1]}${m[2].padStart(2, '0')}${m[3]}${m[4]}`;
+}
+
+/**
+ * The number plate a "VIN" really is, or null for a real chassis number. Dealers asked for the VIN send
+ * the plate again ("RCMH12AB1234"), and the website would show that as the chassis number.
+ */
+export function plateInVin(value: string | undefined | null): string | null {
+  const bare = String(value ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^(?:RC|REG|VIN|NUMBER|NO)+(?=[A-Z]{2}\d|\d{2}BH)/, '');
+  return /^(?:[A-Z]{2}\d{1,2}[A-Z]{0,3}\d{4}|\d{2}BH\d{4}[A-Z]{1,2})$/.test(bare) ? normalizeRc(bare) : null;
 }
 
 /** An RC number written anywhere in the dealer's texts ("RC MH12AB1234", a line with just the plate). */

@@ -1,4 +1,4 @@
-import { badgeAsVariant, carsInBatch, parseDealerText, spellLikeDealersip } from '../src/conflicts';
+import { badgeAsVariant, carsInBatch, missingFromList, nameAsTyped, parseDealerText, saysAnotherCar, spellLikeDealersip } from '../src/conflicts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,10 +11,10 @@ import { FileStore, MemoryStore, keys } from '../src/store';
 import { parseMessageReceived, verifySignature, WapkitClient, type MessageReceivedEvent } from '../src/wapkit';
 import { mergeDetails, missingFields, parseIndianNumber, parseKeyValueText } from '../src/dealersip/parse';
 import { matchTrim, parseTrimOptions, type TrimOption } from '../src/dealersip/trims';
-import { choosePlate, findRcInText, makeFromTrim, normalizeRc, parseRcResponse, rcDetails } from '../src/dealersip/rc';
+import { choosePlate, findRcInText, makeFromTrim, normalizeRc, parseRcResponse, plateInVin, rcDetails } from '../src/dealersip/rc';
 import { backupProvider, chain, parseImageReading, readCarMessages, rotateKeys, type VisionProvider } from '../src/dealersip/vision';
 import { buildPurchaseFields, DealersipError, DealersipSessionExpiredError, extractToken, listingUrl, keepAlive, normalizeSessionCookie } from '../src/dealersip/client';
-import { CarAutomation, isCancelWord, isDoneWord, isGreetingWord, isNoNumberWord, type Deps, type Sender } from '../src/automation';
+import { asksToBuy, CarAutomation, isCancelWord, isDoneWord, isGreetingWord, isNoNumberWord, type Deps, type Sender } from '../src/automation';
 import { interpretAnswer, numberedOptions, parseClient, questionFor, tappedChoice } from '../src/conversation';
 import { createServer, stayAwake } from '../src/server';
 import { RemoteLogin } from '../src/remote-login';
@@ -638,7 +638,7 @@ km: 66000`));
     expect(replies[1]).toContain('*RC and car do not match.*');
   });
 
-  it('two different cars in one batch: nothing is posted, the dealer is asked to send one at a time', async () => {
+  it('two different cars in one batch: nothing is posted, the photos are kept and the dealer says which car it is', async () => {
     const vision = {
       details: { make: 'Tata', model: 'Harrier' }, carPhotoIndexes: [0],
       parts: [
@@ -653,8 +653,8 @@ km: 66000`));
     a.stop();
     await a.processBatch(sender);
     expect(created).toHaveLength(0);
-    expect(replies[0]).toContain('*Two different cars found*');
-    expect(replies[0]).toMatch(/Kia[\s\S]*Tata|Tata[\s\S]*Kia/);
+    expect(replies[0]).toContain('*Which car is this?*');
+    expect(replies[0]).toMatch(/\*1\* Tata Harrier\n\*2\* Kia Seltos\n\*3\* Two different cars/); // the typed car comes first
     expect(await store.lrange(keys.batch(BOT, DEALER))).toEqual([]);
   });
 
@@ -1297,8 +1297,8 @@ describe('conversation flow', () => {
     const a = make({ askClient: false }, { lookupRc: lookup as unknown as Deps['lookupRc'] });
     await a.onMessage(event('m1', 'image', '📎 Image received'));
     await say(a, 'm2', 'rc: MH12AB1234\nvin: MA3ERLF1S00353535\nmodel: Maruti Suzuki Baleno DELTA (CVT)\nyear: 2019\ncolor: Black\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
-    expect(last().choices[1]).toBe('car_trim_362');
-    await say(a, 'm3', '2'); // the dealer picks a model while the RC service is down
+    expect(last().choices[2]).toBe('car_trim_362');
+    await say(a, 'm3', '3'); // after the own name, the dealer picks a model while the RC service is down
     up = true;
     await store.del(keys.rc('MH12AB1234')); // the 2 minutes have passed
     await say(a, 'm4', '2');
@@ -1350,6 +1350,128 @@ describe('conversation flow', () => {
     await say(a, 'v3', 'done');
     expect(last().text).not.toContain('Two different cars');
     expect(last().text).toContain('2 photos');
+  });
+
+  // One Venue was refused twice because a photo was read as an Exter.
+  const VENUE_TRIMS = [{ id: 601, name: 'Hyundai Venue SX' }, { id: 602, name: 'Hyundai Exter SX' }, { id: 603, name: 'Kia SONET D1.5 6MT HTK(O)' }, { id: 604, name: 'Kia SELTOS D1.5 6AT HTX' }, { id: 605, name: 'Mercedes-Benz AMG GT S' }];
+  const VENUE_FORM = `<input name="__RequestVerificationToken" type="hidden" value="t" /><select name="intTrimID">${VENUE_TRIMS.map((t) => `<option value="${t.id}">${t.name}</option>`).join('')}</select>`;
+  const VENUE_TEXT = 'Car name - Hyundai Venue\nCAR MODEL - SX\nYEAR - 2021\nKM - 72,000\nColour - Silver\nInterior - Black\nVIN - MALFC81DLMM123456\nPrice - 750000';
+  const venueRead = {
+    details: { make: 'Hyundai', model: 'Exter' }, carPhotoIndexes: [0, 1], detailCardIndexes: [],
+    parts: [{ source: 'photo', index: 0, details: { make: 'Hyundai', model: 'Exter' } }, { source: 'photo', index: 1, details: {} }, { source: 'text', details: {} }],
+  };
+  const venue = async () => {
+    const read = vi.fn(async () => venueRead);
+    const a = make({ askClient: false }, { loadForm: async () => VENUE_FORM, read: read as unknown as Deps['read'] });
+    await a.onMessage(event('w1', 'image', '📎 Image received'));
+    await a.onMessage(event('w2', 'image', '📎 Image received'));
+    await say(a, 'w3', VENUE_TEXT);
+    expect(last().text).toContain('*Which car is this?*');
+    expect(last().text).toMatch(/I see two names: Hyundai Venue and Hyundai Exter/); // the typed name first
+    expect(last().choices).toEqual(['car_which_0', 'car_which_1', 'car_cancel']);
+    return { a, read };
+  };
+
+  it.each(['1', 'same car', 'venue', 'yes'])('two names in one batch: "%s" keeps the photos and goes on with that car', async (answer) => {
+    const { a, read } = await venue();
+    await say(a, 'w4', answer);
+    expect(read).toHaveBeenCalledTimes(1); // nothing is read or sent again
+    expect(last().text).toContain('*Car:* Hyundai Venue SX');
+    expect(last().text).toContain('*Photos:* 2');
+    await say(a, 'w5', '2');
+    expect(created).toHaveLength(1);
+    expect(created[0].details).toMatchObject({ year: 2021, kilometers: 72000, price: 750000 });
+  });
+
+  it('two names in one batch: more photos are kept, unclear text is silent, "done" asks again, 3 drops', async () => {
+    const { a } = await venue();
+    const before = sent.length;
+    await say(a, 'x1', 'what happened');
+    expect(sent).toHaveLength(before);
+    await a.onMessage(event('x2', 'image', '📎 Image received'));
+    await say(a, 'x3', 'done');
+    expect(last().text).toContain('*Which car is this?*');
+    await say(a, 'x4', '3');
+    expect(last().text).toContain('*Cancelled*');
+    expect(created).toHaveLength(0);
+  });
+
+  const own = async (name: string, overrides: Partial<Deps> = {}) => {
+    const typedCar = { details: {}, carPhotoIndexes: [0], detailCardIndexes: [], parts: [{ source: 'text', details: {} }] };
+    const a = make({ askClient: false }, { loadForm: async () => VENUE_FORM, read: (async () => typedCar) as unknown as Deps['read'], ...overrides });
+    await a.onMessage(event('o1', 'image', '📎 Image received'));
+    await say(a, 'o2', `model: ${name}\nyear: 2021\nkm: 85300\nprice: 851000\ncolour: White\ninterior: Beige\nvin: MALFC81DLMM654321`);
+    return a;
+  };
+
+  it('a model the website does not list: the first choice keeps the own name of the dealer, without the website', async () => {
+    const rows: Array<{ car: string }> = [];
+    const a = await own('Kia Sonet HTX', { stockRow: async (row) => { rows.push(row); } });
+    expect(last().choices[0]).toBe('car_own');
+    expect(last().text).toContain('The first choice keeps your name');
+    await say(a, 'o3', '1');
+    expect(created).toHaveLength(0);
+    expect(sent.map((m) => m.text).join('\n')).toContain('*Not listed on the website*');
+    await vi.waitFor(() => expect(rows[0]?.car).toBe('2021 Kia Sonet HTX'));
+  });
+
+  it('the closest website model is picked: posts and stock keep the own name of the dealer', async () => {
+    const rows: Array<{ car: string }> = [];
+    const a = await own('Kia Sonet HTX', { stockRow: async (row) => { rows.push(row); } });
+    await say(a, 'o3', '2');
+    expect(last().text).toContain('*Name on Facebook and Instagram:* Kia Sonet HTX');
+    expect(last().text).toContain('*Name on the website:* Kia SONET D1.5 6MT HTK(O)');
+    await say(a, 'o4', '2');
+    expect(created).toHaveLength(1);
+    await vi.waitFor(() => expect(rows[0]?.car).toBe('2021 Kia Sonet HTX'));
+  });
+
+  it('a name the list does have gets no own-name choice, and the list name is posted', () => {
+    const list: TrimOption[] = [{ id: 1, name: 'Toyota Corolla LE' }, { id: 2, name: 'Toyota Corolla XLE' }, { id: 3, name: 'Mercedes-Benz AMG GT S' }, { id: 4, name: 'Kia SONET D1.5 6MT HTK(O)' }, { id: 5, name: 'Kia SELTOS HTX' }];
+    expect(missingFromList('Toyota Corolla', list.slice(0, 2))).toBe(false);
+    expect(missingFromList('Mercedes-Benz GLC', [list[2]])).toBe(true);
+    expect(saysAnotherCar('Toyota Corolla', 'Toyota Corolla LE', list)).toBe(false);
+    expect(saysAnotherCar('Mercedes-Benz GLC', 'Mercedes-Benz AMG GT S', list)).toBe(true);
+    expect(saysAnotherCar('Kia Sonet HTX', 'Kia SONET D1.5 6MT HTK(O)', list)).toBe(true);
+    expect(saysAnotherCar(undefined, 'Kia SELTOS HTX', list)).toBe(false);
+    // "W4" came from a photo, not from the dealer: it is not part of their name.
+    expect(nameAsTyped({ make: 'Mahindra', model: 'XUV500', variant: 'W4' }, ['Mahindra XUV500\n2017\n1st owner'])).toBe('Mahindra XUV500');
+  });
+
+  it('a number plate sent as the VIN is never saved as the VIN', async () => {
+    const down = async (_s: unknown, rc: string) => ({ rc, found: false, temporary: true, error: 'service down' });
+    for (const typed of ['RCMH49AC4222', 'rc:MH49AC4222', 'MH49AC4222', 'RC MH 49 AC 4222', 'vin: MH49AC4222', 'VIN MH49AC4222']) {
+      const a = make({ askClient: false }, { lookupRc: down as unknown as Deps['lookupRc'] });
+      await store.del(keys.pending(BOT, DEALER), keys.batch(BOT, DEALER));
+      await a.onMessage(event(`p1${typed}`, 'image', '📎 Image received'));
+      await say(a, `p2${typed}`, 'Ciaz 2014 black\nrc: MH49AC4222\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
+      await say(a, `p3${typed}`, typed);
+      expect([typed, last().text]).toEqual([typed, expect.stringContaining('*Send the VIN (chassis number)*')]);
+      expect(JSON.parse((await store.get(keys.pending(BOT, DEALER)))!).details.vin).toBeUndefined();
+    }
+    expect(created).toHaveLength(0);
+  });
+
+  it('a real chassis number is still a VIN', () => {
+    for (const vin of ['MA3ERLF1S00313131', 'MALFC81DLMM123456', 'MA3EYD81S00']) expect([vin, plateInVin(vin)]).toEqual([vin, null]);
+    for (const plate of ['RCMH49AC4222', 'MH49AC4222', 'RC 22BH1234AA', 'VINMH31FR8937']) expect(plateInVin(plate)).toMatch(/^(MH|22BH)/);
+  });
+
+  it('"Required Hyundai venue" with no car open is Buy, not a new car', async () => {
+    const ai: boolean[] = [];
+    const a = make({ askClient: false }, { setAi: async (_s: Sender, on: boolean) => { ai.push(on); } });
+    await say(a, 'b1', 'Required Hyundai venue');
+    expect(last().text).toContain('*Buy a car is on.*');
+    expect(last().text).toContain('example: Hyundai venue');
+    expect(ai.at(-1)).toBe(true);
+    const before = sent.length;
+    await say(a, 'b2', 'Hyundai venue'); // the Wapkit AI answers now
+    expect(sent).toHaveLength(before);
+  });
+
+  it('tells a wish for a car from a car to post', () => {
+    for (const t of ['Required Hyundai venue', 'Required venue', 'venue chahiye', 'mala swift pahije', 'need automatic car']) expect([t, asksToBuy(t)]).toEqual([t, true]);
+    for (const t of ['Hyundai venue 2021', 'model: venue\nprice: 5 lakh', 'done', '5 lakh, 54000 km', 'Hi', 'rc: MH12AB1234', 'Mahindra XUV500 2017 1st owner diesel insurance lapsed']) expect([t, asksToBuy(t)]).toEqual([t, false]);
   });
 
   it('tells a variant badge or a part of the name from a second car', () => {
