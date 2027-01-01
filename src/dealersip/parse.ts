@@ -129,7 +129,7 @@ function assignField(out: CarDetails, key: keyof CarDetails, raw: unknown) {
     case 'vin': {
       const vin = String(raw).toUpperCase().replace(/[^A-Z0-9]/g, '');
       const plate = plateInVin(vin);
-      if (plate) out.registration ??= plate; // a number plate is never the chassis number
+      if (plate) out.registration ??= plate; // looked up first; the dealer may choose it as the VIN later
       else if (vin) out.vin = vin;
       return;
     }

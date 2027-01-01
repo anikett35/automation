@@ -1438,18 +1438,28 @@ describe('conversation flow', () => {
     expect(nameAsTyped({ make: 'Mahindra', model: 'XUV500', variant: 'W4' }, ['Mahindra XUV500\n2017\n1st owner'])).toBe('Mahindra XUV500');
   });
 
-  it('a number plate sent as the VIN is never saved as the VIN', async () => {
+  it('a number plate is looked up first, and is used as the VIN when the dealer chooses that', async () => {
     const down = async (_s: unknown, rc: string) => ({ rc, found: false, temporary: true, error: 'service down' });
-    for (const typed of ['RCMH49AC4222', 'rc:MH49AC4222', 'MH49AC4222', 'RC MH 49 AC 4222', 'vin: MH49AC4222', 'VIN MH49AC4222']) {
+    for (const typed of ['1', 'RCMH49AC4222', 'rc:MH49AC4222', 'MH49AC4222', 'RC MH 49 AC 4222', 'vin: MH49AC4222', 'VIN MH49AC4222']) {
       const a = make({ askClient: false }, { lookupRc: down as unknown as Deps['lookupRc'] });
       await store.del(keys.pending(BOT, DEALER), keys.batch(BOT, DEALER));
       await a.onMessage(event(`p1${typed}`, 'image', '📎 Image received'));
       await say(a, `p2${typed}`, 'Ciaz 2014 black\nrc: MH49AC4222\nprice: 4.5 lakh\nkm: 66000\ninterior: beige');
-      await say(a, `p3${typed}`, typed);
-      expect([typed, last().text]).toEqual([typed, expect.stringContaining('*Send the VIN (chassis number)*')]);
+      expect(last().text).toContain('*Send the VIN (chassis number)*');
       expect(JSON.parse((await store.get(keys.pending(BOT, DEALER)))!).details.vin).toBeUndefined();
+      await say(a, `p3${typed}`, typed);
+      expect([typed, last().text]).toEqual([typed, expect.not.stringContaining('*Send the VIN')]);
+      expect(JSON.parse((await store.get(keys.pending(BOT, DEALER)))!).details).toMatchObject({ registration: 'MH49AC4222', vin: 'RCMH49AC4222' });
     }
     expect(created).toHaveLength(0);
+  });
+
+  it('a plate that was not looked up yet is not used as the VIN', () => {
+    expect(interpretAnswer({ field: 'vin', choices: [] }, 'MH49AC4222').details).toEqual({ registration: 'MH49AC4222' });
+    const noted = questionFor('vin', { rc: 'MH49AC4222' }).ask;
+    expect(interpretAnswer(noted, 'MH31FR8937').details).toEqual({ registration: 'MH31FR8937' });
+    expect(interpretAnswer(noted, 'MA3ERLF1S00313131').details).toEqual({ vin: 'MA3ERLF1S00313131' });
+    expect(interpretAnswer(noted, '2').noVin).toBe(true);
   });
 
   it('a real chassis number is still a VIN', () => {
